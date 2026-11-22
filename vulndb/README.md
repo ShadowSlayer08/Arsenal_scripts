@@ -24,22 +24,30 @@ vulndb/
 # fast layer: exploits + KEV + EPSS + nuclei (no NVD), -> ./vulndb.sqlite
 arsenal vulndb-build --only kev,epss,nuclei,exploitdb,metasploit
 
-# add the version->CVE map for specific software (targeted, quick):
-arsenal vulndb-build --nvd-keyword openssh
+# add the product->version->CVE map OFFLINE from the fkie-cad mirror (no key):
+arsenal vulndb-build --nvd-mirror recent     # last 3 years; use 'all' for full history
 
-# full NVD version map (large; paced — set NVD_API_KEY to go faster):
-NVD_API_KEY=xxxx arsenal vulndb-build --nvd-full
+# or via the live NVD API (needs NVD_API_KEY to be reliable):
+NVD_API_KEY=xxxx arsenal vulndb-build --nvd-keyword openssh
 ```
 Incremental/again: re-run; `--refresh` ignores the local cache and re-fetches.
 
-> **Version→CVE map needs NVD.** The exploit/KEV/EPSS/nuclei layer builds from
-> small index files and is fully offline-capable. The `product+version → CVE`
-> map (the `cve_cpe_match` table) comes only from NVD, whose **keyless** public
-> API aggressively throttles (503 / timeouts) — so for that layer set an
-> `NVD_API_KEY` (free from nvd.nist.gov) and run `--nvd-full`. The builder
-> retries with backoff, but without a key a full import is slow/unreliable.
-> Without it, CVE→exploit and `--cve` lookups still work; only version-matching
-> is unavailable.
+> **Version→CVE map — build it offline from the mirror (no API key).** The
+> `product+version → CVE` map (the `cve_cpe_match` table) needs NVD's CPE data.
+> NVD's keyless live API throttles hard (503 / timeouts), so the reliable path
+> is the **fkie-cad mirror** of the NVD feeds:
+>
+> ```bash
+> arsenal vulndb-build --nvd-mirror recent      # last 3 years (fast, current CVEs)
+> arsenal vulndb-build --nvd-mirror 2023,2024   # specific years
+> arsenal vulndb-build --nvd-mirror all         # full history (~250k CVEs, bigger DB)
+> ```
+>
+> Each year is a small `CVE-<year>.json.xz` (1–12 MB) — no key, no throttling.
+> (The live API is still available via `NVD_API_KEY` + `--nvd-full` / `--nvd-keyword`.)
+> After a mirror import, re-run `--only epss` to score the newly-added CVEs.
+> Without any NVD layer, CVE→exploit and `--cve` lookups still work; only
+> version-matching needs it.
 
 ## Look up
 

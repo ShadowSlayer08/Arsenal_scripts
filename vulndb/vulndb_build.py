@@ -33,6 +33,9 @@ EPSS_URL  = "https://epss.cyentia.com/epss_scores-current.csv.gz"
 NUCLEI_URL= "https://raw.githubusercontent.com/projectdiscovery/nuclei-templates/main/cves.json"
 EDB_URL   = "https://gitlab.com/exploit-database/exploitdb/-/raw/main/files_exploits.csv"
 MSF_URL   = "https://raw.githubusercontent.com/rapid7/metasploit-framework/master/db/modules_metadata_base.json"
+# fkie-cad community mirror of the NVD CVE feeds — per-year CVE-<year>.json.xz.
+# Offline bootstrap of the CVE->CPE version map without NVD's throttled live API.
+MIRROR_URL = "https://github.com/fkie-cad/nvd-json-data-feeds/releases/latest/download/CVE-%s.json.xz"
 
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
 
@@ -256,6 +259,47 @@ def _nvd_one(conn, cve):
                      int(cm.get("vulnerable", True))))
 
 
+# ---------------------------------------------------------------- NVD mirror
+def resolve_years(spec):
+    cur = time.gmtime().tm_year
+    spec = (spec or "recent").strip().lower()
+    if spec in ("recent", "", "true"):
+        return [str(y) for y in range(cur, cur - 3, -1)]
+    if spec == "all":
+        return [str(y) for y in range(1999, cur + 1)]
+    out = []
+    for part in spec.replace(" ", "").split(","):
+        if part.isdigit():
+            out.append(part)
+    return out or [str(cur)]
+
+
+def ingest_nvd_mirror(conn, spec, cache, timeout, insecure, force):
+    """Build the CVE->CPE version map from the fkie-cad mirror's per-year feeds."""
+    years = resolve_years(spec)
+    log("  nvd-mirror: years %s" % ",".join(years))
+    n = 0
+    for yr in years:
+        url = MIRROR_URL % yr
+        try:
+            raw = cached_get(url, cache, timeout, insecure, force)
+        except Exception as e:
+            log("  nvd-mirror %s: fetch failed (%s)" % (yr, e)); continue
+        try:
+            doc = json.loads(lzma.decompress(raw))
+        except Exception as e:
+            log("  nvd-mirror %s: decompress/parse failed (%s)" % (yr, e)); continue
+        items = doc.get("cve_items") or doc.get("vulnerabilities") or []
+        for rec in items:
+            _nvd_one(conn, rec.get("cve", rec))   # mirror records ARE the cve object
+            n += 1
+        conn.commit()
+        log("  nvd-mirror %s: %d CVEs" % (yr, len(items)))
+    note_source(conn, "nvd", "fkie-cad/nvd-json-data-feeds",
+                "NVD content (U.S. Gov work) via the fkie-cad mirror — redistributable", n)
+    return n
+
+
 # --------------------------------------------------------------------------- KEV
 def ingest_kev(conn, cache, timeout, insecure, force):
     raw = cached_get(KEV_URL, cache, timeout, insecure, force)
@@ -401,7 +445,10 @@ def main():
                     help="comma list of: nvd,kev,epss,nuclei,exploitdb,metasploit (default: %s)" % DEFAULT_ONLY)
     ap.add_argument("--nvd-keyword", help="import NVD CVEs matching this keyword (targeted, quick)")
     ap.add_argument("--nvd-cpe", help="import NVD CVEs for this CPE match string")
-    ap.add_argument("--nvd-full", action="store_true", help="import the full NVD (large, paced)")
+    ap.add_argument("--nvd-full", action="store_true", help="import the full NVD via the live API (large, paced)")
+    ap.add_argument("--nvd-mirror", nargs="?", const="recent", default=None,
+                    help="build the CVE->CPE version map OFFLINE from the fkie-cad mirror; "
+                         "arg: 'recent' (last 3y, default), 'all', or a year list e.g. 2023,2024")
     ap.add_argument("--nvd-api-key", default=os.environ.get("NVD_API_KEY"))
     ap.add_argument("--max-nvd-pages", type=int, default=0, help="cap NVD pages (0=all)")
     ap.add_argument("--epss-all", action="store_true", help="insert EPSS rows even for unknown CVEs")
@@ -417,6 +464,9 @@ def main():
     nvd_requested = args.nvd_keyword or args.nvd_cpe or args.nvd_full or ("nvd" in (args.only or "").split(","))
 
     try:
+        if args.nvd_mirror is not None:
+            log("[*] NVD mirror (fkie-cad, offline CVE->CPE map)…")
+            log("    nvd-mirror: %d CVEs" % ingest_nvd_mirror(conn, args.nvd_mirror, cache, args.timeout, args.insecure, args.refresh))
         if nvd_requested:
             mode, val = ("keyword", args.nvd_keyword) if args.nvd_keyword else \
                         ("cpe", args.nvd_cpe) if args.nvd_cpe else ("full", None)
