@@ -20,6 +20,9 @@
 #     ./webscan-heavy.sh --depth 3 --max-pages 120 https://app.example.com
 #     ./webscan-heavy.sh --no-brute https://app.example.com         # crawl only, no path discovery
 #     ./webscan-heavy.sh --active https://app.example.com           # + safe injection indicators
+#     ./webscan-heavy.sh --cookie "session=abc" --active https://app/  # authenticated scan
+#     ./webscan-heavy.sh --header "Authorization: Bearer X" https://api/
+#     ./webscan-heavy.sh --nuclei https://app.example.com           # + nuclei templates (if installed)
 #     ./webscan-heavy.sh --json https://app.example.com
 #
 set -uo pipefail
@@ -29,6 +32,9 @@ MAXPAGES=60
 WORDLIST=""
 DO_BRUTE=1
 DO_ACTIVE=0
+DO_NUCLEI=0
+COOKIE=""
+HEADER=""
 TIMEOUT=10
 JSON=0
 SCOPE=""
@@ -58,6 +64,9 @@ while [[ $# -gt 0 ]]; do
         -w|--wordlist) WORDLIST="${2:?}"; shift 2 ;;
         --no-brute)   DO_BRUTE=0; shift ;;
         --active)     DO_ACTIVE=1; shift ;;
+        --nuclei)     DO_NUCLEI=1; shift ;;
+        --cookie)     COOKIE="${2:?}"; shift 2 ;;
+        --header)     HEADER="${HEADER}${2:?}"$'\n'; shift 2 ;;
         --scope)      SCOPE="${2:?}"; shift 2 ;;
         -t|--timeout) TIMEOUT="${2:?}"; shift 2 ;;
         --json)       JSON=1; shift ;;
@@ -80,12 +89,18 @@ scope_ok() {
 }
 
 read -r -d '' ENGINE <<'PYEOF' || true
-import sys, os, re, json, html, time
+import sys, os, re, json, html, time, shutil, subprocess
 import urllib.request, urllib.parse, urllib.error
 
 TARGET=os.environ["TARGET"]; DEPTH=int(os.environ["DEPTH"]); MAXPAGES=int(os.environ["MAXPAGES"])
 TIMEOUT=float(os.environ["TIMEOUT"]); DO_BRUTE=os.environ["DO_BRUTE"]=="1"; DO_ACTIVE=os.environ["DO_ACTIVE"]=="1"
 WORDLIST=os.environ.get("WORDLIST",""); UA="arsenal-webscan-heavy/1.0"
+DO_NUCLEI=os.environ.get("DO_NUCLEI","0")=="1"
+# authenticated scanning: a session Cookie and/or extra headers sent on every request
+EXTRA_HEADERS={}
+if os.environ.get("COOKIE"): EXTRA_HEADERS["Cookie"]=os.environ["COOKIE"]
+for _h in os.environ.get("HEADER","").split("\n"):
+    if ":" in _h: _k,_v=_h.split(":",1); EXTRA_HEADERS[_k.strip()]=_v.strip()
 
 if not re.match(r"^https?://", TARGET): TARGET="https://"+TARGET
 base=urllib.parse.urlparse(TARGET); origin=base.scheme+"://"+base.netloc
@@ -96,9 +111,11 @@ WORDS=["admin","login","administrator","api","api/v1","api/v2","config","config.
        "actuator/health","swagger","swagger-ui.html","openapi.json","robots.txt","sitemap.xml","test","dev",
        "staging","old","tmp","uploads","console","debug","status",".DS_Store","web.config","dump.sql"]
 
-def fetch(url, method="GET"):
+def fetch(url, method="GET", data=None, ctype=None):
     try:
-        req=urllib.request.Request(url, method=method, headers={"User-Agent":UA})
+        h=dict(EXTRA_HEADERS); h["User-Agent"]=UA
+        if ctype: h["Content-Type"]=ctype
+        req=urllib.request.Request(url, method=method, headers=h, data=data)
         with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
             body=r.read(1500000).decode("utf-8","replace")
             return r.status, dict(r.headers), body, r.geturl()
@@ -108,6 +125,19 @@ def fetch(url, method="GET"):
         return e.code, dict(e.headers or {}), body, url
     except Exception:
         return 0, {}, "", url
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k): return None   # don't follow — we want the 3xx Location
+_NOFOLLOW=urllib.request.build_opener(_NoRedirect)
+def location_of(url):   # returns the Location header of a single (unfollowed) request
+    try:
+        h=dict(EXTRA_HEADERS); h["User-Agent"]=UA
+        r=_NOFOLLOW.open(urllib.request.Request(url, headers=h), timeout=TIMEOUT)
+        return r.headers.get("Location","") or ""
+    except urllib.error.HTTPError as e:
+        return (e.headers.get("Location","") if e.headers else "") or ""
+    except Exception:
+        return ""
 
 def same_origin(u):
     p=urllib.parse.urlparse(u); return (p.scheme in ("http","https")) and p.netloc==base.netloc
@@ -181,8 +211,25 @@ if DO_BRUTE:
         hot=[d["path"] for d in discovered if d["code"]==200 and re.search(r"\.git|\.env|\.svn|backup|dump\.sql|web\.config|\.DS_Store", d["path"])]
         if hot: problems.append("exposed sensitive paths: "+", ".join(hot))
 
+# ---- API surface: GraphQL introspection + Swagger/OpenAPI discovery ----
+graphql=[]; swagger=[]
+for gp in ("/graphql","/api/graphql","/graphql/console","/v1/graphql"):
+    code,_,_,_=fetch(origin+gp)
+    if code in (200,400,405):
+        q=json.dumps({"query":"{__schema{queryType{name}}}"}).encode()
+        sc,_,sb,_=fetch(origin+gp, method="POST", data=q, ctype="application/json")
+        if sc==200 and ("__schema" in sb or "queryType" in sb):
+            graphql.append(gp); problems.append("GraphQL introspection enabled at %s (schema disclosure)"%gp)
+        elif code==200:
+            endpoints.add(origin+gp)
+for sp in ("/swagger.json","/openapi.json","/v2/api-docs","/v3/api-docs","/api-docs","/swagger/v1/swagger.json","/swagger-ui.html"):
+    code,_,sbody,_=fetch(origin+sp)
+    if code==200 and re.search(r'"swagger"|"openapi"|swagger-ui', sbody, re.I):
+        swagger.append(sp)
+if swagger: problems.append("API spec exposed: "+", ".join(swagger)+" (enumerate endpoints/params)")
+
 # ---- safe, opt-in injection INDICATORS (benign markers only) ----
-xss=[]; sqli=[]
+xss=[]; sqli=[]; ssti=[]; redir=[]; lfi=[]
 if DO_ACTIVE:
     targets=list(endpoints)[:40]
     marker="arsxss"+str(len(endpoints)%9973)+"zz"
@@ -201,13 +248,55 @@ if DO_ACTIVE:
             tu=p._replace(query=urllib.parse.urlencode(q2)).geturl()
             _,_,rb,_=fetch(tu)
             if SQL_ERR.search(rb): sqli.append({"url":u,"param":qs[i][0]}); break
+        # SSTI indicator: {{7*7}} -> does 49 come back next to our marker?
+        for i in range(len(qs)):
+            q2=list(qs); q2[i]=(qs[i][0], "ars"+"{{7*7}}")
+            tu=p._replace(query=urllib.parse.urlencode(q2)).geturl()
+            _,_,rb,_=fetch(tu)
+            if "ars49" in rb: ssti.append({"url":u,"param":qs[i][0]}); break
+        # LFI indicator: a traversal to /etc/passwd -> the root: line signature (benign read attempt)
+        for i in range(len(qs)):
+            q2=list(qs); q2[i]=(qs[i][0], "../../../../../../etc/passwd")
+            tu=p._replace(query=urllib.parse.urlencode(q2)).geturl()
+            _,_,rb,_=fetch(tu)
+            if re.search(r"root:.*:0:0:", rb): lfi.append({"url":u,"param":qs[i][0]}); break
+        # open-redirect indicator: only redirect-ish params; does Location echo our host?
+        for i in range(len(qs)):
+            if not re.search(r"url|redirect|next|return|dest|goto|continue", qs[i][0], re.I): continue
+            q2=list(qs); q2[i]=(qs[i][0], "https://evil.arsenal-audit.example/")
+            tu=p._replace(query=urllib.parse.urlencode(q2)).geturl()
+            if "evil.arsenal-audit.example" in location_of(tu):   # unfollowed 3xx Location
+                redir.append({"url":u,"param":qs[i][0]}); break
     if xss: problems.append("reflected-XSS indicator: %d endpoint(s) reflect an unencoded marker (verify manually)"%len(xss))
     if sqli: problems.append("SQL-error indicator: %d endpoint(s) return a DB error on a quote (possible SQLi; verify)"%len(sqli))
+    if ssti: problems.append("SSTI indicator: %d endpoint(s) evaluated {{7*7}} to 49 (template injection; verify)"%len(ssti))
+    if lfi: problems.append("LFI indicator: %d endpoint(s) returned the /etc/passwd signature on traversal (verify)"%len(lfi))
+    if redir: problems.append("open-redirect indicator: %d param(s) reflect an external Location (verify)"%len(redir))
+
+# ---- nuclei integration (opt-in, when the binary is present) ----
+nuclei_hits=[]
+if DO_NUCLEI and shutil.which("nuclei"):
+    try:
+        pr=subprocess.run(["nuclei","-u",TARGET,"-silent","-jsonl","-duc","-timeout","10","-rl","50"],
+                          capture_output=True, text=True, timeout=300)
+        for ln in (pr.stdout or "").splitlines():
+            try: t=json.loads(ln)
+            except Exception: continue
+            tid=t.get("template-id") or t.get("templateID",""); sev=(t.get("info",{}) or {}).get("severity","")
+            if tid: nuclei_hits.append({"template":tid,"severity":sev})
+        for h in nuclei_hits:
+            if h["severity"] in ("high","critical"):
+                problems.append("nuclei %s: %s"%(h["severity"], h["template"]))
+    except Exception:
+        pass
+elif DO_NUCLEI:
+    problems.append("note: --nuclei requested but the nuclei binary is not installed")
 
 out={"tool":"webscan-heavy","host":base.netloc,"url":TARGET,"reachable":n>0,
      "pages_crawled":n,"forms":len(forms),"endpoints":len(endpoints),"params":sorted(params)[:50],
-     "discovered":discovered,"js_files":len(js_files),
-     "xss_indicators":xss,"sqli_indicators":sqli,"problems":problems}
+     "discovered":discovered,"js_files":len(js_files),"graphql":graphql,"swagger":swagger,
+     "xss_indicators":xss,"sqli_indicators":sqli,"ssti_indicators":ssti,
+     "lfi_indicators":lfi,"redirect_indicators":redir,"nuclei":nuclei_hits,"problems":problems}
 print(json.dumps(out))
 PYEOF
 
@@ -229,7 +318,8 @@ else:
 for t in "${TARGETS[@]}"; do
     if ! scope_ok "$t"; then err "out of scope (per $SCOPE): $t — skipping"; EXIT_CODE=2; continue; fi
     out="$(TARGET="$t" DEPTH="$DEPTH" MAXPAGES="$MAXPAGES" TIMEOUT="$TIMEOUT" DO_BRUTE="$DO_BRUTE" \
-           DO_ACTIVE="$DO_ACTIVE" WORDLIST="$WORDLIST" python3 -c "$ENGINE" 2>/dev/null)"
+           DO_ACTIVE="$DO_ACTIVE" DO_NUCLEI="$DO_NUCLEI" COOKIE="$COOKIE" HEADER="$HEADER" \
+           WORDLIST="$WORDLIST" python3 -c "$ENGINE" 2>/dev/null)"
     [[ -z "$out" ]] && { err "scan failed for $t"; continue; }
     if [[ ${JSON} -eq 1 ]]; then printf '%s\n' "$out"; else printf '%s' "$out" | render; fi
     printf '%s' "$out" | grep -q '"problems":\[\]' || EXIT_CODE=1
