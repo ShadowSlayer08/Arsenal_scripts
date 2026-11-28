@@ -22,6 +22,13 @@ dns/http/smb/ldap/kerberos/smtp/snmp/ftp/db audits and vulndb/cve-lookup.
 stdlib only; opens the vuln DB read-only.
 """
 import argparse, json, os, re, sqlite3, sys, time
+# use the one shared severity model (lib/severity.py) when available, so the
+# graph ranks findings identically to report.sh and the webapp
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "lib"))
+try:
+    from severity import classify as _classify
+except Exception:
+    _classify = None
 
 SCHEMA = "arsenal-redribbon/1.0"
 CVE_RE = re.compile(r"CVE-\d{4}-\d{4,7}", re.I)
@@ -37,6 +44,8 @@ TOOL_PROTO = {
 
 
 def sev_of(text):
+    if _classify:
+        return _classify(text)["severity"]
     m = re.match(r"\s*\[?\s*(CRITICAL|HIGH|MEDIUM|LOW|INFO)\b", text, re.I)
     if m:
         return m.group(1).lower()
@@ -147,7 +156,8 @@ def ingest(g, obj):
         prob = str(prob)
         fid = "finding:%s:%s:%s:%s:%d" % (g.run_id, tool, host, port or "-", i)
         g.node(fid, "Finding", prob[:80],
-               {"evidence": prob, "severity": sev_of(prob), "host": host, "port": port},
+               {"evidence": prob, "severity": sev_of(prob),
+                "score": (_classify(prob)["score"] if _classify else None), "host": host, "port": port},
                tool=tool)
         g.edge(fid, "FOUND_BY", tnode)
         if anchor != tnode:
