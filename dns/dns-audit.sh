@@ -196,6 +196,26 @@ dns_query() {
 
 resolves() { [[ -n "$(dns_query A "$1")" || -n "$(dns_query AAAA "$1")" ]]; }
 
+# Recursive count of SPF DNS-lookup mechanisms (RFC 7208 §4.6.4 limit = 10).
+# Follows include:/redirect= into their records with a visited-set + depth cap.
+spf_count() {
+    local d="$1" seen="${2:-}" spf tok cnt=0 tgt sub toks
+    case "$seen" in *"|$d|"*) echo 0; return ;; esac
+    seen="${seen}|$d|"
+    [[ "$(printf '%s' "$seen" | tr -cd '|' | wc -c)" -gt 30 ]] && { echo 0; return; }
+    spf="$(dns_query TXT "$d" | grep -i 'v=spf1' | head -1)"
+    [[ -z "$spf" ]] && { echo 0; return; }
+    read -ra toks <<<"$spf"
+    for tok in "${toks[@]}"; do
+        case "$tok" in
+            include:*|+include:*) cnt=$((cnt+1)); tgt="${tok#*include:}"; sub="$(spf_count "$tgt" "$seen")"; cnt=$((cnt+sub)) ;;
+            redirect=*)           cnt=$((cnt+1)); tgt="${tok#redirect=}"; sub="$(spf_count "$tgt" "$seen")"; cnt=$((cnt+sub)) ;;
+            a|a:*|+a|+a:*|mx|mx:*|+mx|+mx:*|ptr|ptr:*|+ptr|exists:*|+exists:*) cnt=$((cnt+1)) ;;
+        esac
+    done
+    echo "$cnt"
+}
+
 # wildcard IP set (random label); empty when the domain has no wildcard record
 wildcard_ips() { dns_query A "arsenal-wild-${RANDOM}${RANDOM}.$1" | sort -u | paste -sd, -; }
 
@@ -234,7 +254,7 @@ for e in data:
 }
 
 # takeover-prone CNAME targets (non-exhaustive, DNS-only signal)
-TAKEOVER_RE='github\.io|herokudns|herokuapp|s3.*amazonaws|azurewebsites|cloudfront\.net|ghost\.io|wpengine|fastly\.net|pantheonsite|readthedocs|surge\.sh|bitbucket\.io|zendesk|helpscout|unbounce|desk\.com|cargocollective|statuspage|launchrock|feedpress'
+TAKEOVER_RE='github\.io|herokudns|herokuapp|s3.*amazonaws|azurewebsites|cloudfront\.net|ghost\.io|wpengine|fastly\.net|pantheonsite|readthedocs|surge\.sh|bitbucket\.io|zendesk|helpscout|unbounce|desk\.com|cargocollective|statuspage|launchrock|feedpress|tumblr\.com|intercom|aftership|bigcartel|campaignmonitor|canny\.io|getresponse|hatenablog|helpjuice|helprace|kajabi|ngrok\.io|pingdom|smartling|teamwork|thinkific|tictail|tilda\.ws|uptimerobot|uservoice|webflow\.io|wishpond|wordpress\.com|wufoo|smugmug|strikingly|myshopify|netlify\.app|vercel|render\.com|gitbook\.io|frontify|readme\.io|simplebooklet|shortcm|short\.io|smartjob'
 
 audit_domain() {
     local d="$1"
@@ -259,8 +279,8 @@ audit_domain() {
     fi
     # RFC 7208: an SPF record causing >10 DNS-lookup mechanisms is a permerror
     if [[ -n "$spf" ]]; then
-        local spf_lookups; spf_lookups="$(echo "$spf" | grep -oiE '(^| )(include:|a[: ]|a$|mx[: ]|mx$|ptr|exists:|redirect=)' | wc -l | tr -d ' ')"
-        [[ "${spf_lookups:-0}" =~ ^[0-9]+$ ]] && (( spf_lookups > 10 )) && problems+=("SPF: ${spf_lookups} DNS-lookup mechanisms (>10 = permerror per RFC 7208)")
+        local spf_total; spf_total="$(spf_count "$d" "")"
+        [[ "${spf_total:-0}" =~ ^[0-9]+$ ]] && (( spf_total > 10 )) && problems+=("SPF: ${spf_total} recursive DNS lookups (include/redirect/a/mx) — >10 is a permerror (RFC 7208)")
     fi
 
     # --- DMARC ---------------------------------------------------------------
@@ -270,8 +290,13 @@ audit_domain() {
     if [[ -z "$dmtxt" ]]; then
         problems+=("DMARC: no record")
     else
-        local pol; pol="$(echo "$dmtxt" | grep -oiE 'p=[a-z]+' | head -1 | cut -d= -f2)"
+        local pol sp pct
+        pol="$(echo "$dmtxt" | grep -oiE '(^|[;[:space:]])p=[a-z]+' | grep -oiE 'p=[a-z]+' | head -1 | cut -d= -f2)"
+        sp="$(echo "$dmtxt" | grep -oiE 'sp=[a-z]+' | head -1 | cut -d= -f2)"
+        pct="$(echo "$dmtxt" | grep -oiE 'pct=[0-9]+' | head -1 | cut -d= -f2)"
         [[ "${pol,,}" == "none" ]] && problems+=("DMARC: policy p=none (monitor only, not enforced)")
+        [[ "${pol,,}" =~ ^(quarantine|reject)$ && "${sp,,}" == "none" ]] && problems+=("DMARC: sp=none — subdomains unprotected despite p=${pol}")
+        [[ -n "$pct" && "$pct" =~ ^[0-9]+$ && "$pct" -lt 100 ]] && problems+=("DMARC: pct=${pct} — only ${pct}% of mail is subject to the policy")
         echo "$dmtxt" | grep -qiE 'rua=' || problems+=("DMARC: no rua= aggregate reporting address")
     fi
 
