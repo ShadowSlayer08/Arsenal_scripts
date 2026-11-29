@@ -95,6 +95,9 @@ scan_url() {
         local cn; cn="$(echo "$ck" | sed -E 's/^[Ss]et-[Cc]ookie:[ ]*([^=]+)=.*/\1/' | tr -d '\r')"
         echo "$ck" | grep -qi 'HttpOnly' || problems+=("cookie ${cn}: no HttpOnly")
         [[ "$scheme" == "https" ]] && { echo "$ck" | grep -qi 'Secure' || problems+=("cookie ${cn}: no Secure"); }
+        echo "$ck" | grep -qiE 'SameSite=None' && ! echo "$ck" | grep -qi 'Secure' && problems+=("cookie ${cn}: SameSite=None without Secure (modern browsers drop it)")
+        [[ "$scheme" == "https" ]] && echo "$cn" | grep -qiE 'sess|auth|token|jwt|sid|login' && ! echo "$cn" | grep -qE '^__(Host|Secure)-' && problems+=("cookie ${cn}: session cookie without a __Host-/__Secure- prefix")
+        echo "$ck" | grep -qoE 'eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+' && problems+=("cookie ${cn}: value looks like a JWT (inspect alg/claims; none/HS confusion)")
     done < <(printf '%s' "$hdrs" | grep -aiE '^Set-Cookie:')
     # disclosure
     echo "$server" | grep -qE '[0-9]+\.[0-9]+' && problems+=("version disclosure in Server: ${server}")
@@ -143,6 +146,17 @@ print("MIXED\t%d"%mixed)
     [[ "${login:-0}" -gt 0 && "$scheme" != "https" ]] && problems+=("login form served over cleartext http")
 
     # well-known paths + a few exposed files (soft-404 aware)
+    # CSP weakness analysis (header already fetched)
+    local csp; csp="$(printf '%s' "$hdrs" | hget 'Content-Security-Policy')"
+    if [[ -n "$csp" ]]; then
+        echo "$csp" | grep -qiE "script-src[^;]*'unsafe-inline'" && problems+=("CSP: script-src allows 'unsafe-inline'")
+        echo "$csp" | grep -qiE "script-src[^;]*'unsafe-eval'"   && problems+=("CSP: script-src allows 'unsafe-eval'")
+        echo "$csp" | grep -qiE "(script-src|default-src)[^;]*[^a-z-]\*" && problems+=("CSP: wildcard * source in script-src/default-src")
+    fi
+    # dangerous HTTP methods (one OPTIONS request)
+    local allow; allow="$(curl -sS -I -X OPTIONS --max-time "$TIMEOUT" -A "$UA" "$url" 2>/dev/null | hget 'Allow')"
+    echo "$allow" | grep -qiE 'PUT|DELETE|PATCH' && problems+=("HTTP write methods allowed: ${allow}")
+
     local wellknown="" exposed=()
     if [[ ${DO_PROBE} -eq 1 ]]; then
         local baseline; baseline="$(code_of "${base}/arsenal_nonexistent_baseline_9f3a2b")"
