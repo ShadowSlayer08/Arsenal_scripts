@@ -38,3 +38,22 @@ jobs:
             echo "bash -n $f"
             bash -n "$f"
           done < <(git ls-files '*.sh')
+
+  pycompile:
+    name: py_compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Byte-compile every python file
+        run: python3 -m py_compile $(git ls-files '*.py')
+
+  tests:
+    name: functional + safety
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run the offline test harness
+        # contract conformance, severity model, report/graph/SARIF, and the
+        # safety-regression gate (intrusive checks must stay opt-in) — all
+        # against a local 127.0.0.1 app, no external targets.
+        run: bash tests/run.sh
