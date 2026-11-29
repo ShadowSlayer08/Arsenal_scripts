@@ -67,7 +67,8 @@ class H(http.server.BaseHTTPRequestHandler):
         elif u.path == "/robots.txt":
             self._s(200, "User-agent: *\nDisallow: /admin\n", "text/plain")
         elif u.path == "/app.js":
-            self._s(200, 'fetch("/api/users?role=admin");', "application/javascript")
+            # includes the canonical AWS *example* key so secret detection can be tested
+            self._s(200, 'fetch("/api/users?role=admin"); var k="AKIAIOSFODNN7EXAMPLE";', "application/javascript")
         else:
             self._s(404, "not found")
 

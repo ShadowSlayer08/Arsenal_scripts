@@ -104,7 +104,16 @@ for _h in os.environ.get("HEADER","").split("\n"):
 
 if not re.match(r"^https?://", TARGET): TARGET="https://"+TARGET
 base=urllib.parse.urlparse(TARGET); origin=base.scheme+"://"+base.netloc
-problems=[]; pages=[]; forms=[]; endpoints=set(); params=set(); discovered=[]; js_files=set()
+problems=[]; pages=[]; forms=[]; endpoints=set(); params=set(); discovered=[]; js_files=set(); secrets=set()
+SECRET_RE=[("AWS access key", r"AKIA[0-9A-Z]{16}"),
+           ("Google API key", r"AIza[0-9A-Za-z_\-]{35}"),
+           ("Slack token", r"xox[baprs]-[0-9A-Za-z-]{10,}"),
+           ("private key", r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+           ("JWT", r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
+           ("generic api key/secret", r"(?i)(?:api[_-]?key|client[_-]?secret|access[_-]?token)[\"'\s:=]{1,4}[A-Za-z0-9_\-]{20,}")]
+def scan_secrets(text, where):
+    for name, rx in SECRET_RE:
+        if re.search(rx, text or ""): secrets.add("%s @ %s" % (name, where))
 SQL_ERR=re.compile(r"SQL syntax|mysql_fetch|ORA-\d{5}|PostgreSQL.*ERROR|SQLite3?::|ODBC SQL|Unclosed quotation|syntax error at or near", re.I)
 WORDS=["admin","login","administrator","api","api/v1","api/v2","config","config.php","backup","backup.zip",
        ".git/HEAD",".env",".svn/entries","wp-admin","wp-login.php","phpmyadmin","server-status","actuator",
@@ -161,18 +170,28 @@ def extract(url, body):
 
 # ---- crawl (BFS, bounded) ----
 seen=set([TARGET]); queue=[(TARGET,0)]; n=0
+# seed the crawl from robots.txt Disallow + sitemap.xml <loc> (more surface)
+for seed in ("/robots.txt","/sitemap.xml"):
+    sc,_,sb,_=fetch(origin+seed)
+    if sc==200:
+        for m in re.findall(r"Disallow:\s*(\S+)|<loc>\s*([^<\s]+)", sb or "", re.I):
+            path=(m[0] or m[1]).strip()
+            u=urllib.parse.urljoin(origin, path)
+            if path and same_origin(u) and u not in seen: seen.add(u); queue.append((u,1))
 while queue and n<MAXPAGES:
     url,d=queue.pop(0)
     st,hd,body,final=fetch(url)
     if st==0: continue
     n+=1; pages.append({"url":url,"status":st})
+    scan_secrets(body, url)
     if d<DEPTH and "text/html" in hd.get("Content-Type",""):
         for link in extract(url, body):
             if same_origin(link) and link not in seen and len(seen)<MAXPAGES*3:
                 seen.add(link); queue.append((link, d+1))
-# fetch JS to mine more endpoints
+# fetch JS to mine more endpoints + scan for secrets
 for j in list(js_files)[:20]:
     _,_,jb,_=fetch(j)
+    scan_secrets(jb, j)
     for m in re.findall(r"""["'](/[A-Za-z0-9_\-/]+(?:\?[^"']*)?)["']""", jb):
         if "/" in m and len(m)>3: endpoints.add(urllib.parse.urljoin(origin,m))
 
@@ -292,9 +311,11 @@ if DO_NUCLEI and shutil.which("nuclei"):
 elif DO_NUCLEI:
     problems.append("note: --nuclei requested but the nuclei binary is not installed")
 
+if secrets: problems.append("exposed secrets/keys: "+"; ".join(sorted(secrets))[:240])
+
 out={"tool":"webscan-heavy","host":base.netloc,"url":TARGET,"reachable":n>0,
      "pages_crawled":n,"forms":len(forms),"endpoints":len(endpoints),"params":sorted(params)[:50],
-     "discovered":discovered,"js_files":len(js_files),"graphql":graphql,"swagger":swagger,
+     "discovered":discovered,"js_files":len(js_files),"graphql":graphql,"swagger":swagger,"secrets":sorted(secrets),
      "xss_indicators":xss,"sqli_indicators":sqli,"ssti_indicators":ssti,
      "lfi_indicators":lfi,"redirect_indicators":redir,"nuclei":nuclei_hits,"problems":problems}
 print(json.dumps(out))

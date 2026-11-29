@@ -75,7 +75,7 @@ check "$(printf '%s' "$r" | assert_json 'http-audit' 'tool==http-audit' 'problem
 r="$(bash "$ROOT/appsec/webscan-lite.sh" --json "$BASEURL/" 2>/dev/null)"
 check "$(printf '%s' "$r" | assert_json 'webscan-lite' 'tool==webscan-lite' 'problems>=3')" "webscan-lite finds weaknesses"
 r="$(bash "$ROOT/appsec/webscan-heavy.sh" --active --json "$BASEURL/" 2>/dev/null)"
-check "$(printf '%s' "$r" | assert_json 'webscan-heavy' 'tool==webscan-heavy' 'has:graphql' 'has:ssti_indicators' 'xss_indicators>=1')" "webscan-heavy crawl + indicators"
+check "$(printf '%s' "$r" | assert_json 'webscan-heavy' 'tool==webscan-heavy' 'has:graphql' 'has:ssti_indicators' 'xss_indicators>=1' 'secrets>=1')" "webscan-heavy crawl + indicators + secrets"
 
 # ---- 3. severity model -----------------------------------------------------
 sect "severity model"
