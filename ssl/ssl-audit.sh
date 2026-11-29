@@ -187,6 +187,35 @@ probe_vulns() {
     for k in "${!VSTATE[@]}"; do [[ $first -eq 0 ]] && VULN_JSON+=","; VULN_JSON+="\"$k\":true"; first=0; done
 }
 
+# ---- certificate deep-inspection (one handshake, detection-only) ------------
+# Chain length, OCSP stapling, must-staple, embedded CT/SCT, and mTLS request.
+# Sets globals CD_CHAIN, CD_OCSP, CD_MUSTSTAPLE, CD_SCT, CD_MTLS, CD_PROBLEMS[].
+probe_cert_deep() {
+    local host="$1" port="$2" sni="$3"
+    CD_CHAIN=""; CD_OCSP="unknown"; CD_MUSTSTAPLE="no"; CD_SCT="unknown"; CD_MTLS="no"; CD_PROBLEMS=()
+    local cd
+    cd="$(echo | timeout "${TIMEOUT}" openssl s_client -connect "${host}:${port}" -servername "$sni" \
+            ${STARTTLS:+-starttls "$STARTTLS"} -showcerts -status -tlsextdebug -msg 2>&1)"
+    [[ -z "$cd" ]] && return
+    CD_CHAIN="$(grep -c 'BEGIN CERTIFICATE' <<<"$cd")"
+    # OCSP stapling
+    if grep -qiE 'OCSP Response Status: *successful' <<<"$cd"; then CD_OCSP="stapled"
+    elif grep -qiE 'OCSP response: *no response sent|OCSP Response Status' <<<"$cd"; then CD_OCSP="not_stapled"
+    else CD_OCSP="not_stapled"; fi
+    # certificate transparency: SCT via any delivery (embedded, TLS ext, or OCSP)
+    grep -qiE 'CT Precertificate SCTs|signed certificate timestamp|1\.3\.6\.1\.4\.1\.11129\.2\.4\.2' <<<"$cd" && CD_SCT="yes"
+    # client-certificate request (mTLS)
+    grep -qiE 'CertificateRequest|Acceptable client certificate CA names' <<<"$cd" && CD_MTLS="yes"
+    # must-staple (TLS Feature / status_request) on the leaf
+    local leaf
+    leaf="$(awk '/BEGIN CERTIFICATE/{n++} n==1{print} /END CERTIFICATE/{if(n==1)exit}' <<<"$cd" | openssl x509 -noout -text 2>/dev/null)"
+    grep -qiE 'TLS Feature|1\.3\.6\.1\.5\.5\.7\.1\.24|status_request' <<<"$leaf" && CD_MUSTSTAPLE="yes"
+    # findings
+    [[ "$CD_OCSP" == "not_stapled" ]] && CD_PROBLEMS+=("no OCSP stapling (clients fetch revocation out-of-band; enable stapling)")
+    [[ "$CD_MUSTSTAPLE" == "yes" && "$CD_OCSP" != "stapled" ]] && CD_PROBLEMS+=("must-staple set but no OCSP response stapled (hard-fail misconfig)")
+    [[ "$CD_MTLS" == "yes" ]] && CD_PROBLEMS+=("server requests a client certificate (mTLS) — note for access testing")
+}
+
 # ---------------------------------------------------------- per-host handler --
 audit_host() {
     local target="$1"
@@ -302,6 +331,11 @@ audit_host() {
 
     (( hard == 1 )) && EXIT_CODE=1
 
+    # --- certificate deep-inspection (chain/OCSP/must-staple/CT + mTLS) -------
+    probe_cert_deep "$host" "$port" "$sni"
+    local cdp
+    for cdp in "${CD_PROBLEMS[@]:-}"; do [[ -n "$cdp" ]] && j_problems+=("$cdp"); done
+
     # --- optional safe TLS vulnerability probes ------------------------------
     local cve_json=""
     if [[ ${DO_VULN} -eq 1 ]]; then
@@ -338,6 +372,11 @@ audit_host() {
             "${j_keybits:-null}" "$(jesc "$j_keyalg")" "$(jesc "$j_sigalg")" "$j_selfsigned"
         printf '"hostname_match":"%s","chain_valid":%s,' "$j_hostmatch" \
             "$([[ "$j_chainok" == "true" ]] && echo true || echo false)"
+        printf '"chain_len":%s,"ocsp_stapled":"%s","must_staple":%s,"sct":%s,"mtls":%s,' \
+            "${CD_CHAIN:-null}" "$(jesc "$CD_OCSP")" \
+            "$([[ "$CD_MUSTSTAPLE" == "yes" ]] && echo true || echo false)" \
+            "$([[ "$CD_SCT" == "yes" ]] && echo true || echo false)" \
+            "$([[ "$CD_MTLS" == "yes" ]] && echo true || echo false)"
         if [[ ${DO_VULN} -eq 1 ]]; then
             printf '"vulns":{%s},"cve_refs":[%s],"cipher_order":"%s","pfs":%s,"dh_bits":%s,"tls_grade":"%s",' \
                 "${VULN_JSON}" "${cve_json}" "$(jesc "$V_CIPHER_ORDER")" \
@@ -365,6 +404,11 @@ audit_host() {
     field "Self-signed"  "$j_selfsigned"
     field "Hostname match" "$j_hostmatch"
     field "Chain valid"  "$j_chainok"
+    field "Chain length" "${CD_CHAIN:-?} cert(s)"
+    field "OCSP stapling" "$CD_OCSP"
+    field "CT (SCT)"     "$CD_SCT"
+    [[ "$CD_MUSTSTAPLE" == "yes" ]] && field "Must-staple" "yes"
+    [[ "$CD_MTLS" == "yes" ]] && field "Client cert (mTLS)" "requested"
     field "Protocols"    "${j_protos:-none}"
     if [[ ${DO_VULN} -eq 1 ]]; then
         [[ -n "$V_CIPHER_ORDER" ]] && field "Cipher order"    "$V_CIPHER_ORDER"
