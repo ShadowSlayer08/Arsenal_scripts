@@ -18,13 +18,18 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-    def _s(self, code, body, ct="text/html", loc=None):
+    def _s(self, code, body, ct="text/html", loc=None, cookie=None):
         self.send_response(code)
         self.send_header("Content-Type", ct)
         if loc:
             self.send_header("Location", loc)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.end_headers()
         self.wfile.write(body.encode())
+
+    def _authed(self):
+        return "session=valid" in self.headers.get("Cookie", "")
 
     def do_POST(self):
         u = urlparse(self.path)
@@ -35,6 +40,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 self._s(200, '{"data":{"__schema":{"queryType":{"name":"Query"}}}}', "application/json")
             else:
                 self._s(400, '{"errors":["bad"]}', "application/json")
+        elif u.path == "/login":
+            # weak session cookie: no HttpOnly/Secure/SameSite, no __Host- prefix
+            self._s(200, "<html><body>welcome</body></html>", cookie="session=valid; Path=/")
         else:
             self._s(404, "nope")
 
@@ -69,6 +77,26 @@ class H(http.server.BaseHTTPRequestHandler):
         elif u.path == "/app.js":
             # includes the canonical AWS *example* key so secret detection can be tested
             self._s(200, 'fetch("/api/users?role=admin"); var k="AKIAIOSFODNN7EXAMPLE";', "application/javascript")
+        elif u.path == "/login":
+            self._s(200, '<html><head><title>Login</title></head><body>'
+                         '<form method=post action=/login><input type=password name=password></form></body></html>')
+        elif u.path in ("/account", "/settings", "/api/me", "/logout"):
+            # authenticated area: only the session cookie unlocks it
+            if not self._authed():
+                self._s(302, "redirecting", loc="/login")
+            elif u.path == "/api/me":
+                self._s(200, '{"user":"alice","role":"admin"}', "application/json")
+            elif u.path == "/logout":
+                self._s(200, "<html><body>bye</body></html>")  # intentionally does NOT invalidate
+            elif u.path == "/settings":
+                self._s(200, '<html><body>settings <a href="/api/me">me</a></body></html>',
+                        cookie="session=valid; Path=/")
+            else:  # /account — weak reissued cookie + no-CSRF form + authed links
+                self._s(200, '<html><head><title>Account</title></head><body>'
+                             '<a href="/settings">settings</a> <a href="/api/me">api</a>'
+                             '<form method=post action=/account/update>'
+                             '<input type=text name=email><input type=submit></form></body></html>',
+                        cookie="session=valid; Path=/")
         else:
             self._s(404, "not found")
 

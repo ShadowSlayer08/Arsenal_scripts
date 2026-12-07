@@ -64,7 +64,7 @@ done
 
 # ---- 1. dispatcher + --help for every tool ---------------------------------
 sect "help / dispatcher"
-for t in ssl ssh dns http smb ldap kerberos smtp snmp ftp db webscan-lite webscan-heavy cve vulndb scope report graph; do
+for t in ssl ssh dns http smb ldap kerberos smtp snmp ftp db webscan-lite webscan-heavy webscan-auth cve vulndb scope report graph; do
     if bash "$ROOT/bin/arsenal" help "$t" >/dev/null 2>&1; then pass "arsenal help $t"; else fail "arsenal help $t"; fi
 done
 
@@ -76,6 +76,8 @@ r="$(bash "$ROOT/appsec/webscan-lite.sh" --json "$BASEURL/" 2>/dev/null)"
 check "$(printf '%s' "$r" | assert_json 'webscan-lite' 'tool==webscan-lite' 'problems>=3')" "webscan-lite finds weaknesses"
 r="$(bash "$ROOT/appsec/webscan-heavy.sh" --active --json "$BASEURL/" 2>/dev/null)"
 check "$(printf '%s' "$r" | assert_json 'webscan-heavy' 'tool==webscan-heavy' 'has:graphql' 'has:ssti_indicators' 'xss_indicators>=1' 'secrets>=1')" "webscan-heavy crawl + indicators + secrets"
+r="$(bash "$ROOT/appsec/webscan-auth.sh" --cookie "session=valid" --json "$BASEURL/account" 2>/dev/null)"
+check "$(printf '%s' "$r" | assert_json 'webscan-auth' 'tool==webscan-auth' 'session_valid==True' 'authed_only_urls>=1' 'problems>=3')" "webscan-auth: live session + authed-surface delta + posture"
 
 # ---- 3. severity model -----------------------------------------------------
 sect "severity model"
@@ -114,6 +116,10 @@ gate "ldap/ldap-audit.sh" 'DO_SIGNING=0' "ldap signing-bind defaults OFF"
 ungated "db/db-audit.sh" 'mysql\|mariadb\) base="mysql-info,mysql-empty-password' "db blank-password login NOT in default set"
 gate "db/db-audit.sh" 'ALLOW_DESTRUCTIVE -eq 1' "db writes behind --unsafe"
 gate "appsec/webscan-heavy.sh" 'if DO_ACTIVE:' "webscan injection indicators behind --active"
+gate "appsec/webscan-auth.sh" 'DO_AUTHZ=0' "webscan-auth access-control differential defaults OFF"
+gate "appsec/webscan-auth.sh" 'DO_LIFECYCLE=0' "webscan-auth logout/lifecycle defaults OFF"
+gate "appsec/webscan-auth.sh" 'DO_ACTIVE=0' "webscan-auth injection handoff defaults OFF"
+gate "appsec/webscan-auth.sh" 'same_origin\(url\): h.update\(sess\)' "webscan-auth session is same-origin-only"
 gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
 
 # ---- summary ---------------------------------------------------------------

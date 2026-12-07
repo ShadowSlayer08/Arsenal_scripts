@@ -35,6 +35,7 @@ declare -A TOOLS=(
     [db]="db/db-audit.sh"
     [webscan-lite]="appsec/webscan-lite.sh"
     [webscan-heavy]="appsec/webscan-heavy.sh"
+    [webscan-auth]="appsec/webscan-auth.sh"
     [cve]="vuln/cve-lookup.sh"
     [vulndb]="vulndb/vulndb-lookup.sh"
     [vulndb-build]="vulndb/vulndb-build.sh"
@@ -60,6 +61,7 @@ declare -A DESC=(
     [db]="exposed DB (redis/mongo/mssql/…): no-auth, defaults, TLS"
     [webscan-lite]="appsec: fast passive web-app posture scan"
     [webscan-heavy]="appsec: deep crawl + discovery + safe injection indicators"
+    [webscan-auth]="appsec: authenticated-session scan (read-only, same-origin session)"
     [cve]="map service product+version to CVEs (online, NVD)"
     [vulndb]="offline CVE+exploit lookup by product+version"
     [vulndb-build]="build/update the offline CVE+exploit DB"
@@ -81,7 +83,7 @@ version() { echo "arsenal toolkit — $ROOT"; }
 list_tools() {
     printf '%sarsenal%s — available tools:\n\n' "$C_BOLD" "$C_RST"
     local k
-    for k in ssl ssh dns http smb ldap kerberos smtp snmp ftp db webscan-lite webscan-heavy cve vulndb vulndb-build graph webapp scope report install; do
+    for k in ssl ssh dns http smb ldap kerberos smtp snmp ftp db webscan-lite webscan-heavy webscan-auth cve vulndb vulndb-build graph webapp scope report install; do
         local path="$ROOT/${TOOLS[$k]}"
         printf '  %s%-8s%s %s\n' "$C_C" "$k" "$C_RST" "${DESC[$k]}"
         [[ -f "$path" ]] || printf '           %s(missing: %s)%s\n' "$C_DIM" "${TOOLS[$k]}" "$C_RST"
