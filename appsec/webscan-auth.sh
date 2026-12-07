@@ -86,6 +86,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ ${#TARGETS[@]} -eq 0 ]] && { err "no target URL given"; usage; exit 2; }
+[[ ${#TARGETS[@]} -gt 1 ]] && { err "one target only — single-target point tool; a host list reuses the session across origins (that, and lists, are Mimir's job)"; exit 2; }
 have python3 || { err "python3 is required"; exit 2; }
 if [[ -z "$COOKIE" && -z "$HEADER" && -z "$BEARER" && -z "$COOKIE_JAR" && -z "$LOGIN_URL" ]]; then
     err "no session supplied — use --cookie / --header / --bearer / --cookie-jar (or --login-url)"
@@ -149,7 +150,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _NOFOLLOW=urllib.request.build_opener(_NoRedirect)
 
 def same_origin(u):
-    p=urllib.parse.urlparse(u); return p.scheme in ("http","https") and p.netloc==base.netloc
+    p=urllib.parse.urlparse(u)
+    # full web origin = scheme + host:port. An http hop on an https target is a
+    # DIFFERENT origin, and attaching the session there would also put it on the
+    # wire in cleartext — so the scheme MUST match, not merely be http(s).
+    return p.scheme==base.scheme and p.netloc.lower()==base.netloc.lower()
+
+# paths the authenticated crawl/discovery must NEVER fetch with the session: a
+# logout (self-invalidation) or a GET-triggered mutation would change state.
+DANGER_RE=re.compile(r"log[-_]?o(?:ut|ff)|sign[-_]?o(?:ut|ff)|end[-_]?session|/(?:delete|destroy|remove|disable|deactivate|revoke|reset|drop|purge|close|cancel|archive)(?:\b|/|$)|[?&]action=(?:delete|disable|remove|revoke|logout)", re.I)
 
 def fetch(url, sess=None, method="GET", data=None, ctype=None, redirect=True):
     # Redirects are followed MANUALLY so the same-origin session decision is
@@ -181,13 +190,16 @@ def fetch(url, sess=None, method="GET", data=None, ctype=None, redirect=True):
         except Exception:
             return 0, {}, "", url, []
 
-LOGIN_SIG=re.compile(r"""name=['"]?(?:password|passwd|pwd)|<form[^>]+login|sign[ -]?in""", re.I)
-def is_authed(st, body): return st==200 and not LOGIN_SIG.search(body or "")
+# a login page is identified by an actual password field — a bare "sign in"
+# link in a nav bar is NOT a login page (matching that text produced authed_only
+# false positives on ordinary public pages).
+PWD_FORM=re.compile(r"""type=["']?password|name=["']?(?:password|passwd|pwd)\b""", re.I)
+def is_authed(st, body): return st==200 and not PWD_FORM.search(body or "")
 def looks_login(st, H, body):
     loc=H.get("location","")
     if st in (301,302,303,307,308) and re.search(r"login|signin|sign-in|auth|sso", loc, re.I): return True
     if st in (401,403): return True
-    if st==200 and LOGIN_SIG.search(body or ""): return True
+    if st==200 and PWD_FORM.search(body or ""): return True
     return False
 def similar(a, b):
     la, lb = len(a or ""), len(b or "")
@@ -196,7 +208,9 @@ def similar(a, b):
 problems=[]
 # ---- optional automated form-login (only if --login-url given) ----
 logged_in=False; login_setcookies=[]; fixation=None
-if LOGIN_URL and LOGIN_DATA:
+if LOGIN_URL and LOGIN_DATA and not same_origin(LOGIN_URL):
+    problems.append("note: --login-url is cross-origin to the target; auto-login skipped so the login origin's cookie is not forwarded to the target (supply the target session directly; cross-origin SSO is out of scope)")
+elif LOGIN_URL and LOGIN_DATA:
     pre=SESS.get("Cookie","")
     lst,lH,lb,_,lsc=fetch(LOGIN_URL, sess=(SESS or None), method="POST",
                           data=LOGIN_DATA.encode(), ctype="application/x-www-form-urlencoded", redirect=False)
@@ -207,7 +221,7 @@ if LOGIN_URL and LOGIN_DATA:
         logged_in=True; "login" in src or src.append("login")
         if pre and pre.split(";")[0].strip()==SESS["Cookie"].split(";")[0].strip():
             fixation="session id not rotated after login (fixation indicator, CWE-384)"
-            problems.append(fixation)
+            if DO_LIFECYCLE: problems.append(fixation)   # lifecycle-category finding
     session_source="+".join(sorted(set(src))) or "none"
 
 # ---- live-session verification gate ----
@@ -243,7 +257,7 @@ while queue and n<MAXPAGES:
         collect_forms(url, body)
         for link in re.findall(r"""(?:href|src|action)=["']([^"'#]+)""", body, re.I):
             ab=urllib.parse.urljoin(url, link)
-            if re.search(r"logout|signout|sign-out|/exit(?:\b|$)", ab, re.I): continue   # never self-logout
+            if DANGER_RE.search(ab): continue   # never self-logout or trigger a GET-mutation
             if same_origin(ab) and ab not in seen and len(seen)<MAXPAGES*3:
                 seen.add(ab); queue.append((ab, d+1))
 # content discovery (authed), bounded
@@ -252,17 +266,20 @@ if DO_BRUTE:
     words=AUTHWORDS
     if WORDLIST and os.path.exists(WORDLIST):
         words=[w.strip() for w in open(WORDLIST,encoding="utf-8",errors="replace") if w.strip() and not w.startswith("#")]
+    words=words[:500]   # hard cap: a point tool, not an unbounded authenticated brute (that is Mimir's lane)
     bogus_st,_,_,_,_=fetch(origin+"/arsenal_nonexistent_9f3a2b", sess=SESS)
     if bogus_st not in (200,206):
         for w in words:
+            if DANGER_RE.search("/"+w): continue   # never brute a logout/mutation path with the session
             code,_,_,_,_=fetch(origin+"/"+w, sess=SESS)
             if code in (200,401,403): discovered.append({"path":"/"+w,"code":code})
 
 # ---- authed-vs-anon delta: which URLs are gated by auth ----
+SENSITIVE=re.compile(r"account|admin|settings|billing|dashboard|profile|user|order|invoice|internal|secret|private|manage|api", re.I)
 cands=[p["url"] for p in pages if p["status"]==200]
 for dd in discovered:
     if dd["code"]==200: cands.append(origin+dd["path"])
-cands=list(dict.fromkeys(cands))[:40]
+cands=[u for u in dict.fromkeys(cands) if not DANGER_RE.search(u)][:40]
 authed_only=[]
 missing_auth=[]
 for u in cands:
@@ -270,8 +287,8 @@ for u in cands:
     nst,nH,nb,_,_=fetch(u, sess=None, redirect=False)
     if is_authed(ast,ab) and looks_login(nst,nH,nb):
         authed_only.append(u)
-    elif is_authed(ast,ab) and is_authed(nst,nb) and similar(ab,nb):
-        missing_auth.append(u)
+    elif is_authed(ast,ab) and is_authed(nst,nb) and similar(ab,nb) and SENSITIVE.search(u):
+        missing_auth.append(u)   # sensitive-looking endpoint also served to anon (candidate only)
 if authed_only: problems.append("authenticated-only surface: %d url(s) require the session (e.g. %s)"%(len(authed_only), ", ".join(authed_only[:3])))
 
 # ---- authed seed posture (headers + cache) vs anonymous ----
@@ -330,10 +347,9 @@ for tok in cand_tokens:
     if not pr: continue
     hdr,pl=pr; iss=[]; alg=str(hdr.get("alg","")).lower()
     if alg=="none": iss.append("alg:none (signature bypass, CWE-347)")
-    elif alg.startswith("hs"): iss.append("HS* symmetric alg (key-confusion risk if RS* expected)")
     if "exp" not in pl: iss.append("no exp claim")
-    roles=[k for k in pl if re.search(r"role|admin|scope|priv|group",k,re.I)]
-    if roles: iss.append("role/scope claims present: "+",".join(roles))
+    # NOTE: HS* algorithms and role/scope claims are NORMAL and are deliberately
+    # NOT reported — flagging them produced false positives on valid tokens.
     if iss: jwt_findings.append({"issues":iss})
 if jwt_findings: problems.append("session-token (JWT) weaknesses: "+"; ".join("; ".join(j["issues"]) for j in jwt_findings))
 
@@ -354,7 +370,7 @@ for gp in ("/graphql","/api/graphql","/v1/graphql","/graphql/console"):
         q=json.dumps({"query":"{__schema{queryType{name}}}"}).encode()
         sc2,_,sb,_,_=fetch(origin+gp, sess=SESS, method="POST", data=q, ctype="application/json")
         if sc2==200 and ("__schema" in sb or "queryType" in sb):
-            graphql.append(gp)
+            graphql.append(gp); break   # one introspection READ is enough to confirm
 for sp in ("/swagger.json","/openapi.json","/v3/api-docs","/api-docs"):
     code,_,sb,_,_=fetch(origin+sp, sess=SESS)
     if code==200 and re.search(r'"swagger"|"openapi"', sb, re.I): swagger.append(sp)
@@ -378,7 +394,7 @@ if DO_LIFECYCLE:
 authz_indicators=[]
 if DO_AUTHZ:
     for u in missing_auth[:30]:
-        authz_indicators.append({"url":u,"type":"authenticated content served WITHOUT a session (missing authn / broken access control, CWE-306/285)"})
+        authz_indicators.append({"url":u,"type":"CANDIDATE: sensitive-looking endpoint served WITHOUT a session (possible missing authn / broken access control, CWE-306/285 — verify manually)"})
     if SESS_B:
         for u in authed_only[:30]:
             bst,bH,bb,_,_=fetch(u, sess=SESS_B, redirect=False)
