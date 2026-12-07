@@ -120,6 +120,7 @@ gate "appsec/webscan-auth.sh" 'DO_AUTHZ=0' "webscan-auth access-control differen
 gate "appsec/webscan-auth.sh" 'DO_LIFECYCLE=0' "webscan-auth logout/lifecycle defaults OFF"
 gate "appsec/webscan-auth.sh" 'DO_ACTIVE=0' "webscan-auth injection handoff defaults OFF"
 gate "appsec/webscan-auth.sh" 'same_origin\(url\): h.update\(sess\)' "webscan-auth session is same-origin-only"
+gate "appsec/webscan-auth.sh" 'hops<5' "webscan-auth follows redirects manually (no cross-origin leak on follow)"
 gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
 
 # ---- summary ---------------------------------------------------------------

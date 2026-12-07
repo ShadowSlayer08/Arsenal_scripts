@@ -146,29 +146,40 @@ session_source="+".join(sorted(set(src))) or "none"
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *a, **k): return None
-_FOLLOW=urllib.request.build_opener()
 _NOFOLLOW=urllib.request.build_opener(_NoRedirect)
 
 def same_origin(u):
     p=urllib.parse.urlparse(u); return p.scheme in ("http","https") and p.netloc==base.netloc
 
 def fetch(url, sess=None, method="GET", data=None, ctype=None, redirect=True):
-    try:
-        h={"User-Agent":UA}
-        if sess and same_origin(url): h.update(sess)   # SAME-ORIGIN-ONLY session attachment
-        if ctype: h["Content-Type"]=ctype
-        req=urllib.request.Request(url, method=method, headers=h, data=data)
-        op=_FOLLOW if redirect else _NOFOLLOW
-        with op.open(req, timeout=TIMEOUT) as r:
-            body=r.read(1000000).decode("utf-8","replace")
-            return r.status, {k.lower():v for k,v in r.headers.items()}, body, r.geturl(), (r.headers.get_all("Set-Cookie") or [])
-    except urllib.error.HTTPError as e:
-        try: body=e.read(100000).decode("utf-8","replace")
-        except Exception: body=""
-        hh=e.headers
-        return e.code, {k.lower():v for k,v in (hh or {}).items()}, body, url, ((hh.get_all("Set-Cookie") if hh else []) or [])
-    except Exception:
-        return 0, {}, "", url, []
+    # Redirects are followed MANUALLY so the same-origin session decision is
+    # re-made at every hop: urllib's built-in follower re-sends the original
+    # headers (Cookie/Authorization) even across origins, which would leak the
+    # session. Here a hop that leaves the origin simply gets no session.
+    hops=0
+    while True:
+        try:
+            h={"User-Agent":UA}
+            if sess and same_origin(url): h.update(sess)   # SAME-ORIGIN-ONLY session attachment
+            if ctype: h["Content-Type"]=ctype
+            req=urllib.request.Request(url, method=method, headers=h, data=data)
+            with _NOFOLLOW.open(req, timeout=TIMEOUT) as r:
+                sc=r.headers.get_all("Set-Cookie") or []
+                if redirect and r.status in (301,302,303,307,308) and hops<5:
+                    loc=r.headers.get("Location")
+                    if loc:
+                        url=urllib.parse.urljoin(url, loc); hops+=1
+                        if r.status in (301,302,303) and method!="GET": method="GET"; data=None; ctype=None
+                        continue
+                body=r.read(1000000).decode("utf-8","replace")
+                return r.status, {k.lower():v for k,v in r.headers.items()}, body, url, sc
+        except urllib.error.HTTPError as e:
+            try: body=e.read(100000).decode("utf-8","replace")
+            except Exception: body=""
+            hh=e.headers
+            return e.code, {k.lower():v for k,v in (hh or {}).items()}, body, url, ((hh.get_all("Set-Cookie") if hh else []) or [])
+        except Exception:
+            return 0, {}, "", url, []
 
 LOGIN_SIG=re.compile(r"""name=['"]?(?:password|passwd|pwd)|<form[^>]+login|sign[ -]?in""", re.I)
 def is_authed(st, body): return st==200 and not LOGIN_SIG.search(body or "")
