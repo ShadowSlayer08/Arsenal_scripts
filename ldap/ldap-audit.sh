@@ -6,7 +6,9 @@
 #   reports and flags:
 #     * anon bind    — does an anonymous (unauthenticated) bind succeed
 #     * rootDSE      — naming contexts, server/DNS name, SASL mechs (no creds)
-#     * domain level — Active Directory domain/forest functional level
+#     * domain level — Active Directory domain + FOREST functional level grading
+#     * CLDAP ping   — one unauth UDP datagram -> forest/domain/DC DNS name/site +
+#                      DC role flags (PDC/GC/KDC) and RODC detection (--no-cldap)
 #     * anon enum    — can an anonymous bind read user/group objects (leak)
 #     * LDAPS        — is 636/tcp (LDAP-over-TLS) offered
 #     * StartTLS     — is the StartTLS extended operation offered on 389
@@ -35,6 +37,7 @@ TIMEOUT=10
 JSON=0
 DO_SIGNING=0        # opt-in only (--signing): the probe sends an active bogus bind
 DO_ENUM=1
+DO_CLDAP=1          # CLDAP NetLogon ping (one unauth UDP datagram); --no-cldap to skip
 PREFER_NMAP=1
 TARGETS=()
 EXIT_CODE=0
@@ -66,6 +69,7 @@ while [[ $# -gt 0 ]]; do
         -t|--timeout)   TIMEOUT="${2:?}"; shift 2 ;;
         --signing)      DO_SIGNING=1; shift ;;
         --no-enum)      DO_ENUM=0; shift ;;
+        --no-cldap)     DO_CLDAP=0; shift ;;
         --no-nmap)      PREFER_NMAP=0; shift ;;
         --json)         JSON=1; shift ;;
         -h|--help)      usage; exit 0 ;;
@@ -89,7 +93,9 @@ have python3 || { err "python3 is required (universal LDAP backend)"; exit 2; }
 #   ldaps       HOST PORT TIMEOUT             TLS wrap + anon bind + rootDSE
 # =============================================================================
 read -r -d '' LDAP_PY <<'PYEOF' || true
-import sys, socket, ssl, json, random
+import sys, socket, ssl, json, random, struct
+try: sys.stdout.reconfigure(newline="\n")
+except Exception: pass
 
 def enc_len(n):
     if n < 0x80: return bytes([n])
@@ -244,6 +250,65 @@ def do_enum(sock, mid, base):
             break
     return count, sample
 
+# --- CLDAP NetLogon ping (single unauthenticated UDP datagram) ---------------
+DS_FLAGS = [(0x1, "PDC"), (0x4, "GC"), (0x8, "LDAP"), (0x10, "DS"), (0x20, "KDC"),
+            (0x40, "TIMESERV"), (0x80, "CLOSEST"), (0x100, "WRITABLE"),
+            (0x200, "GOOD_TIMESERV"), (0x400, "NDNC"), (0x2000, "WS"),
+            (0x4000, "DS_8"), (0x10000, "DS_10"), (0x20000000, "DNS_DC")]
+
+def read_dns_name(b, off):
+    # RFC1035 name with pointer compression, as used in NETLOGON responses
+    labels = []; jumped = False; start = off; hops = 0
+    while off < len(b):
+        ln = b[off]
+        if ln == 0:
+            off += 1; break
+        if ln & 0xC0 == 0xC0:
+            if off + 1 >= len(b): break
+            ptr = ((ln & 0x3F) << 8) | b[off + 1]
+            if not jumped: start = off + 2
+            off = ptr; jumped = True; hops += 1
+            if hops > 20: break
+            continue
+        labels.append(b[off + 1:off + 1 + ln].decode("latin1", "replace")); off += 1 + ln
+    return ".".join(labels), (start if jumped else off)
+
+def parse_netlogon(b):
+    if len(b) < 24: return None
+    op = struct.unpack_from("<H", b, 0)[0]
+    flags = struct.unpack_from("<I", b, 4)[0]
+    off = 24                                        # opcode(2)+sbz(2)+flags(4)+domainGUID(16)
+    names = []
+    for _ in range(8):                              # forest,dnsdom,dnshost,nbdom,nbcomp,user,dcsite,clientsite
+        nm, off = read_dns_name(b, off); names.append(nm)
+        if off >= len(b): break
+    g = lambda i: names[i] if len(names) > i else ""
+    return {"opcode": op, "flags": flags,
+            "roles": [n for m, n in DS_FLAGS if flags & m],
+            "forest": g(0), "dns_domain": g(1), "dc_dns": g(2),
+            "nb_domain": g(3), "dc_site": g(6), "writable": bool(flags & 0x100)}
+
+def cldap_ping(host, port, timeout, domain):
+    def eq(a, v):
+        va = v if isinstance(v, (bytes, bytearray)) else v.encode()
+        return tlv(0xA3, OCTET(a) + OCTET(va))      # equalityMatch [3]
+    flt = tlv(0xA0, eq("DnsDomain", domain) + eq("NtVer", b"\x16\x00\x00\x00"))  # AND [0]
+    body = (OCTET("") + ENUM(0) + ENUM(0) + INTEGER(0) + INTEGER(0) + BOOL(False)
+            + flt + SEQ(OCTET("Netlogon")))
+    msg = SEQ(INTEGER(1), tlv(0x63, body))          # searchRequest over UDP (no TCP framing)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(timeout)
+    try:
+        s.sendto(msg, (host, port)); data, _ = s.recvfrom(8192)
+    finally:
+        s.close()
+    tag, opc = op_of(data)
+    if tag != 0x64: return None                      # expect a searchResEntry
+    _, attrs = parse_entry(opc)
+    for k, v in attrs.items():
+        if k.lower() == "netlogon" and v:
+            return parse_netlogon(v[0].encode("latin1"))
+    return None
+
 def j(obj): print(json.dumps(obj)); sys.exit(0)
 
 def main():
@@ -292,6 +357,17 @@ def main():
             s.close()
         except Exception as e:
             out["error"] = str(e)
+        j(out)
+    elif cmd == "cldap":
+        domain = sys.argv[5] if len(sys.argv) > 5 else ""
+        out = {"cldap": False, "forest": "", "dns_domain": "", "dc_dns": "",
+               "dc_site": "", "nb_domain": "", "roles": [], "writable": None}
+        if domain:
+            try:
+                r = cldap_ping(host, port, timeout, domain)
+                if r: out.update(r); out["cldap"] = True
+            except Exception as e:
+                out["error"] = str(e)
         j(out)
     elif cmd == "ldaps":
         out = {"ldaps": False, "tls_version": "", "cipher": "", "attrs": {}}
@@ -397,7 +473,9 @@ audit_target() {
     local problems=()
     local reachable="false" anon_bind="false" starttls="false" ldaps="false"
     local naming_contexts="" default_nc="" dfl_num="" dfl="" dnshost="" sasl=""
+    local ffl_num="" ffl=""
     local enum_count=-1 enum_sample="" signing_required="null"
+    local cldap_ok="false" cldap_forest="" cldap_dcdns="" cldap_site="" cldap_roles="" cldap_writable=""
 
     # --- core interrogation (rootDSE / anon bind / enum / StartTLS) ----------
     local interro use_nmap_ro=0
@@ -413,6 +491,7 @@ audit_target() {
     naming_contexts="$(jget_attr "$interro" namingContexts)"
     default_nc="$(jget_attr "$interro" defaultNamingContext)"
     dfl_num="$(jget_attr "$interro" domainFunctionality)"
+    ffl_num="$(jget_attr "$interro" forestFunctionality)"
     dnshost="$(jget_attr "$interro" dnsHostName)"
     sasl="$(jget_attr "$interro" supportedSASLMechanisms)"
     enum_count="$(jget "$interro" enum_count)"; [[ -z "$enum_count" ]] && enum_count=-1
@@ -456,6 +535,22 @@ audit_target() {
         signing_required="$(jget "$sj" signing_required)"; [[ -z "$signing_required" ]] && signing_required="null"
     fi
 
+    # --- CLDAP NetLogon ping (single unauth UDP datagram; rich AD topology) ---
+    if [[ ${DO_CLDAP} -eq 1 ]]; then
+        # derive the DNS domain from the default naming context (DC=corp,DC=local)
+        local cldap_domain
+        cldap_domain="$(printf '%s' "$default_nc" | tr 'A-Z' 'a-z' | sed -E 's/dc=//g; s/,/./g')"
+        if [[ -n "$cldap_domain" ]]; then
+            local cj; cj="$(pyprobe cldap "$host" "$port" "$TIMEOUT" "$cldap_domain")"
+            if [[ "$(jget "$cj" cldap)" == "true" ]]; then
+                cldap_ok="true"
+                cldap_forest="$(jget "$cj" forest)"; cldap_dcdns="$(jget "$cj" dc_dns)"
+                cldap_site="$(jget "$cj" dc_site)"; cldap_roles="$(jget "$cj" roles)"
+                cldap_writable="$(jget "$cj" writable)"
+            fi
+        fi
+    fi
+
     # --- findings ------------------------------------------------------------
     if [[ "$anon_bind" == "true" ]]; then
         problems+=("LOW: anonymous bind accepted (rootDSE / server metadata readable without credentials)")
@@ -469,6 +564,14 @@ audit_target() {
                 problems+=("MEDIUM: old domain functional level ${dfl_num} (${dfl}) — likely EOL DC OS")
             fi
         fi
+    fi
+    if [[ "$ffl_num" =~ ^[0-9]+$ ]]; then
+        ffl="$(dfl_name "$ffl_num")"
+        (( ffl_num <= 2 )) && problems+=("HIGH: legacy forest functional level ${ffl_num} (${ffl}) — forest-wide EOL/legacy crypto posture")
+    fi
+    if [[ "$cldap_ok" == "true" ]]; then
+        problems+=("INFO: CLDAP NetLogon ping (one unauth UDP datagram) discloses AD topology — forest=${cldap_forest:-?} dc=${cldap_dcdns:-?} site=${cldap_site:-?} roles=${cldap_roles:-?}")
+        [[ "$cldap_writable" == "false" ]] && problems+=("INFO: responding DC is READ-ONLY (RODC) — the WRITABLE flag is clear; credentials/secrets here are typically cached-only")
     fi
     if [[ ${DO_ENUM} -eq 1 && "$enum_count" =~ ^[0-9]+$ && "$enum_count" -gt 0 ]]; then
         problems+=("HIGH: anonymous directory enumeration allowed — ${enum_count}+ object(s) readable without auth (user/group harvesting for spraying & AS-REP roasting)")
@@ -493,10 +596,15 @@ audit_target() {
         local pj="" first=1 p
         for p in "${problems[@]:-}"; do [[ -z "$p" ]] && continue
             [[ $first -eq 0 ]] && pj+=","; pj+="\"$(jesc "$p")\""; first=0; done
+        local cw_json=null
+        [[ "$cldap_writable" == "true" ]] && cw_json=true
+        [[ "$cldap_writable" == "false" ]] && cw_json=false
         printf '{"tool":"ldap-audit","host":"%s","port":"%s","reachable":true,' "$(jesc "$host")" "$(jesc "$port")"
         printf '"anon_bind":%s,"ldaps":%s,"starttls":%s,' "$anon_bind" "$ldaps" "$starttls"
-        printf '"naming_contexts":"%s","default_nc":"%s","dfl":"%s","dns_host":"%s","sasl_mechs":"%s",' \
-            "$(jesc "$naming_contexts")" "$(jesc "$default_nc")" "$(jesc "${dfl_num:+$dfl_num ($dfl)}")" "$(jesc "$dnshost")" "$(jesc "$sasl")"
+        printf '"naming_contexts":"%s","default_nc":"%s","dfl":"%s","ffl":"%s","dns_host":"%s","sasl_mechs":"%s",' \
+            "$(jesc "$naming_contexts")" "$(jesc "$default_nc")" "$(jesc "${dfl_num:+$dfl_num ($dfl)}")" "$(jesc "${ffl_num:+$ffl_num ($ffl)}")" "$(jesc "$dnshost")" "$(jesc "$sasl")"
+        printf '"cldap":%s,"cldap_forest":"%s","cldap_dc_dns":"%s","cldap_site":"%s","cldap_roles":"%s","cldap_writable":%s,' \
+            "$cldap_ok" "$(jesc "$cldap_forest")" "$(jesc "$cldap_dcdns")" "$(jesc "$cldap_site")" "$(jesc "$cldap_roles")" "$cw_json"
         printf '"anon_enum_count":%s,"anon_enum_sample":"%s","signing_required":%s,"problems":[%s]}\n' \
             "$([[ "$enum_count" =~ ^[0-9]+$ ]] && echo "$enum_count" || echo null)" \
             "$(jesc "$enum_sample")" "$signing_required" "$pj"
@@ -509,7 +617,11 @@ audit_target() {
     [[ -n "$naming_contexts" ]] && field "Naming contexts" "$naming_contexts"
     [[ -n "$default_nc"      ]] && field "Default NC"       "$default_nc"
     [[ -n "$dfl_num"         ]] && field "Domain level"     "${dfl_num} (${dfl})"
+    [[ -n "$ffl_num"         ]] && field "Forest level"     "${ffl_num} (${ffl})"
     [[ -n "$dnshost"         ]] && field "DNS host"         "$dnshost"
+    if [[ "$cldap_ok" == "true" ]]; then
+        field "CLDAP" "forest=${cldap_forest:-?} site=${cldap_site:-?} roles=${cldap_roles:-?}$([[ "$cldap_writable" == "false" ]] && echo " [RODC]")"
+    fi
     [[ -n "$sasl"            ]] && field "SASL mechs"       "$sasl"
     field "LDAPS (636)"  "$ldaps${tlsver:+ ($tlsver)}"
     field "StartTLS"     "$starttls"
