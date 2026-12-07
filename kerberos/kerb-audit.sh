@@ -8,6 +8,11 @@
 #     * pre-auth      — which valid accounts do NOT require Kerberos pre-auth
 #     * AS-REP roast  — captures the AS-REP hash for those accounts (hashcat
 #                       mode 18200) so you can feed creds/hash-triage
+#     * etype / preauth— per-account supported etypes + salt from PA-ETYPE-INFO2
+#                       (flags RC4/etype-23 -> CVE-2022-33679); PKINIT/FAST
+#                       mechanisms offered; AS-REP hash etype grading
+#     * clock skew    — KDC time vs this host (from the KRB-ERROR stime; no extra
+#                       traffic) — large skew breaks Kerberos / hints tampering
 #     * SPN discovery — lists Kerberoastable service accounts (needs creds;
 #                       hashcat mode 13100 when roasted)
 #   Default backend is nmap NSE (krb5-enum-users) for account validity; a
@@ -105,6 +110,8 @@ fi
 # =============================================================================
 read -r -d '' KRB_PY <<'PYEOF' || true
 import sys, socket, struct, json, random, datetime
+try: sys.stdout.reconfigure(newline="\n")
+except Exception: pass
 
 def enc_len(n):
     if n < 0x80: return bytes([n])
@@ -159,6 +166,38 @@ def find_ctx(seq, want):
         if tag == want: return c
     return None
 
+def parse_stime(seqc):
+    st = find_ctx(seqc, 0xA4)                         # stime [4] GeneralizedTime
+    if st is None: return None
+    try: return rd_tlv(st, 0)[1].decode("ascii", "replace")
+    except Exception: return None
+
+def parse_methoddata(mdata):
+    # mdata = METHOD-DATA (SEQUENCE OF PA-DATA). Returns (padata-types, etypes, salts).
+    types = []; etypes = []; salts = []
+    try:
+        _, seq, _ = rd_tlv(mdata, 0)                  # unwrap the SEQUENCE
+        i = 0
+        while i < len(seq):
+            _, pad, i = rd_tlv(seq, i)                 # PA-DATA SEQUENCE content
+            ptc = find_ctx(pad, 0xA1); pvc = find_ctx(pad, 0xA2)
+            if ptc is None: continue
+            pt = int.from_bytes(rd_tlv(ptc, 0)[1], "big"); types.append(pt)
+            if pt == 19 and pvc is not None:           # PA-ETYPE-INFO2
+                _, pv, _ = rd_tlv(pvc, 0)              # OCTET STRING -> ETYPE-INFO2 SEQ OF
+                _, eseq, _ = rd_tlv(pv, 0)
+                j = 0
+                while j < len(eseq):
+                    _, ent, j = rd_tlv(eseq, j)
+                    etc = find_ctx(ent, 0xA0); sac = find_ctx(ent, 0xA1)
+                    if etc is not None: etypes.append(int.from_bytes(rd_tlv(etc, 0)[1], "big"))
+                    if sac is not None:
+                        try: salts.append(rd_tlv(sac, 0)[1].decode("latin1", "replace"))
+                        except Exception: pass
+    except Exception:
+        pass
+    return types, etypes, salts
+
 def send_asreq(host, port, timeout, user, realm):
     pkt = as_req(user, realm)
     s = socket.create_connection((host, port), timeout); s.settimeout(timeout)
@@ -173,7 +212,8 @@ def send_asreq(host, port, timeout, user, realm):
     s.close(); return data
 
 def classify(data, user, realm):
-    out = {"user": user, "status": "unknown", "error_code": None, "etype": None, "hash": None}
+    out = {"user": user, "status": "unknown", "error_code": None, "etype": None, "hash": None,
+           "kdc_time": None, "etypes_str": "", "padata_str": "", "salt": ""}
     if not data: out["status"] = "no-response"; return out
     tag, app, _ = rd_tlv(data, 0)
     _, seqc, _ = rd_tlv(app, 0)
@@ -185,6 +225,18 @@ def classify(data, user, realm):
         # never fabricates a confirmed account in the enumeration result
         out["status"] = {6: "invalid", 25: "valid", 68: "wrong-realm",
                          18: "revoked", 37: "clock-skew"}.get(code, "unknown")
+        out["kdc_time"] = parse_stime(seqc)           # KDC time (any KRB-ERROR) -> clock skew
+        if code == 25:                                # PREAUTH_REQUIRED carries e-data (PA-DATA)
+            ed = find_ctx(seqc, 0xAC)                 # e-data [12] OCTET STRING
+            if ed is not None:
+                try:
+                    _, md, _ = rd_tlv(ed, 0)          # OCTET STRING content = METHOD-DATA
+                    types, etypes, salts = parse_methoddata(md)
+                    out["padata_str"] = ",".join(str(x) for x in types)
+                    out["etypes_str"] = ",".join(str(x) for x in etypes)
+                    out["salt"] = salts[0] if salts else ""
+                except Exception:
+                    pass
     elif tag == 0x6b:                                 # AS-REP -> no pre-auth
         out["status"] = "valid-nopreauth"
         try:
@@ -209,9 +261,17 @@ def main():
         try:
             data = send_asreq(host, port, timeout, u, realm)
             r = classify(data, u, realm)
+            skew = None; kt = r.get("kdc_time")
+            if kt:
+                try:
+                    kdt = datetime.datetime.strptime(kt[:14], "%Y%m%d%H%M%S").replace(tzinfo=datetime.timezone.utc)
+                    skew = int((kdt - datetime.datetime.now(datetime.timezone.utc)).total_seconds())
+                except Exception:
+                    skew = None
             print(json.dumps({"reachable": data is not None,
                               "realm_ok": r["error_code"] != 68,
-                              "error_code": r["error_code"]}))
+                              "error_code": r["error_code"],
+                              "kdc_time": kt, "clock_skew": skew}))
         except Exception as e:
             print(json.dumps({"reachable": False, "realm_ok": None, "error": str(e)}))
     elif cmd == "enum":
@@ -256,6 +316,9 @@ valid_users=()
 roastable=()
 roast_hashes=()
 kerberoastable=()
+krb_etypes=()
+krb_padata=()
+clock_skew=""
 backend="none"
 
 # --- reachability + realm validation (python AS-REQ, universal) --------------
@@ -272,6 +335,12 @@ if [[ "$reachable" != "true" ]]; then
     exit 1
 fi
 [[ "$realm_ok" == "false" ]] && problems+=("HIGH: wrong Kerberos realm '${REALM_UC}' (KDC returned WRONG_REALM) — fix the realm before enumerating")
+# KDC clock skew (zero extra traffic — read from the probe's KRB-ERROR stime)
+clock_skew="$(jget "$probe_j" clock_skew)"
+if [[ "$clock_skew" =~ ^-?[0-9]+$ ]]; then
+    askew="${clock_skew#-}"
+    [[ "$askew" -gt 300 ]] && problems+=("INFO: KDC clock skew ${clock_skew}s vs this host (>5min) — can break Kerberos auth or indicate time tampering")
+fi
 
 # --- account validity + pre-auth status --------------------------------------
 # Engine preference: Impacket GetNPUsers > kerbrute > nmap(validity)+python(preauth)
@@ -328,10 +397,13 @@ run_nmap_validity() {
 
 # enrich: for each candidate, python AS-REQ gives pre-auth status + AS-REP hash
 run_python_enum() {   # args: list of users
-    local uj u st h
+    local uj u st h es pd
     while IFS= read -r uj; do
         [[ -z "$uj" ]] && continue
         st="$(jget "$uj" status)"; u="$(jget "$uj" user)"; h="$(jget "$uj" hash)"
+        es="$(jget "$uj" etypes_str)"; pd="$(jget "$uj" padata_str)"
+        [[ -n "$es" ]] && krb_etypes+=("$es")
+        [[ -n "$pd" ]] && krb_padata+=("$pd")
         case "$st" in
             valid-nopreauth)
                 valid_users+=("$u"); roastable+=("$u")
@@ -370,6 +442,20 @@ mapfile -t roast_hashes  < <(dedup "${roast_hashes[@]:-}")
 [[ ${#valid_users[@]} -gt 0 ]] && problems+=("INFO: ${#valid_users[@]} valid account(s) confirmed via Kerberos (builds a spraying / targeting list)")
 [[ ${#roastable[@]}   -gt 0 ]] && problems+=("HIGH: ${#roastable[@]} account(s) do NOT require Kerberos pre-auth — AS-REP-roastable (offline crack, hashcat -m 18200): ${roastable[*]}")
 
+# --- etype / pre-auth mechanism posture (from PA-ETYPE-INFO2 of valid accounts) ---
+if [[ ${#krb_etypes[@]} -gt 0 ]] && printf '%s\n' "${krb_etypes[@]}" | grep -qw 23; then
+    problems+=("MEDIUM: RC4-HMAC (etype 23) still offered per PA-ETYPE-INFO2 — enables AS-REP/TGS RC4 downgrade (CVE-2022-33679); disable RC4, require AES")
+fi
+if [[ ${#krb_padata[@]} -gt 0 ]]; then
+    printf '%s\n' "${krb_padata[@]}" | grep -qE '(^|,)(16|17)(,|$)' && problems+=("INFO: KDC offers PKINIT pre-authentication (certificate-based; review PKINIT/ESC attack surface)")
+    printf '%s\n' "${krb_padata[@]}" | grep -qE '(^|,)136(,|$)' && problems+=("INFO: KDC offers FAST/armoring (PA-FX-FAST) — confirm it is required, not merely offered")
+fi
+# AS-REP hash etype grading (RC4 hashes crack far faster than AES)
+if [[ ${#roast_hashes[@]} -gt 0 ]]; then
+    rc4h=0; for h in "${roast_hashes[@]}"; do [[ "$h" == '$krb5asrep$23$'* ]] && rc4h=$((rc4h+1)); done
+    [[ $rc4h -gt 0 ]] && problems+=("HIGH: ${rc4h} AS-REP hash(es) use RC4 (hashcat -m 18200, trivially crackable); harden those accounts to AES")
+fi
+
 # --- SPN discovery / Kerberoasting (needs credentials) -----------------------
 if [[ ${DO_SPN} -eq 1 ]]; then
     if [[ -n "$CREDS" ]] && have GetUserSPNs.py; then
@@ -403,6 +489,9 @@ if [[ ${JSON} -eq 1 ]]; then
     for p in "${problems[@]:-}"; do [[ -z "$p" ]] && continue; [[ $first -eq 0 ]] && pj+=","; pj+="\"$(jesc "$p")\""; first=0; done
     printf '{"tool":"kerb-audit","host":"%s","port":%s,"realm":"%s","reachable":true,"backend":"%s",' \
         "$(jesc "$DC")" "$PORT" "$(jesc "$REALM_UC")" "$(jesc "$backend")"
+    cs_json="null"; [[ "$clock_skew" =~ ^-?[0-9]+$ ]] && cs_json="$clock_skew"
+    etypes_flat="$(printf '%s\n' "${krb_etypes[@]:-}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
+    printf '"clock_skew":%s,"preauth_etypes":"%s",' "$cs_json" "$(jesc "$etypes_flat")"
     printf '"valid_users":[%s],"asrep_roastable":[%s],"asrep_hashes":[%s],"asrep_hash_count":%s,"kerberoastable":[%s],"problems":[%s]}\n' \
         "$(jarr "${valid_users[@]:-}")" "$(jarr "${roastable[@]:-}")" "$(jarr "${roast_hashes[@]:-}")" "${#roast_hashes[@]}" \
         "$(jarr "${kerberoastable[@]:-}")" "$pj"
@@ -410,8 +499,13 @@ else
     section "${DC} (realm ${REALM_UC})"
     field "KDC port"   "${PORT}/tcp reachable"
     field "Realm"      "$([[ "$realm_ok" == "false" ]] && echo "WRONG (KDC rejected)" || echo "accepted")"
+    [[ "$clock_skew" =~ ^-?[0-9]+$ ]] && field "Clock skew" "${clock_skew}s vs this host"
     field "Valid users" "${#valid_users[@]}${valid_users:+ — ${valid_users[*]}}"
     field "Roastable"   "${#roastable[@]}${roastable:+ — ${roastable[*]}}"
+    if [[ ${#krb_etypes[@]} -gt 0 ]]; then
+        etypes_disp="$(printf '%s\n' "${krb_etypes[@]}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
+        [[ -n "$etypes_disp" ]] && field "Pre-auth etypes" "$etypes_disp"
+    fi
     [[ ${#roast_hashes[@]} -gt 0 ]] && field "Hashes" "${#roast_hashes[@]} captured (in --json asrep_hashes[], and listed below)"
     [[ ${DO_SPN} -eq 1 ]] && field "Kerberoastable" "${#kerberoastable[@]}${kerberoastable:+ — ${kerberoastable[*]}}"
     if [[ ${#problems[@]} -eq 0 ]]; then ok "no Kerberos exposures detected for the supplied input"
