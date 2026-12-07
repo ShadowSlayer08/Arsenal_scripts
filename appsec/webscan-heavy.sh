@@ -8,6 +8,12 @@
 #   indicators — reflected-marker XSS and SQL-error-signature probes that send
 #   BENIGN markers only and never execute or weaponize anything.
 #
+#   Default-on passive depth (parse-only, no JS executed): retire.js-style
+#   JS-library -> CVE fingerprint, server/CMS product+version -> products[]
+#   (graph/vulndb anchor), DOM-XSS source->sink co-occurrence (--no-dom to skip),
+#   source-map exposure, CSP deep grading, directory-listing detection,
+#   HTML-comment harvest, and verbose-error/stack-trace disclosure.
+#
 #   Heavier than webscan-lite (many requests). Honor your rules of engagement;
 #   only scan apps you own or are explicitly authorized to test. Use --scope to
 #   gate the target through engage/scope-guard.sh first.
@@ -19,6 +25,7 @@
 #     ./webscan-heavy.sh https://app.example.com
 #     ./webscan-heavy.sh --depth 3 --max-pages 120 https://app.example.com
 #     ./webscan-heavy.sh --no-brute https://app.example.com         # crawl only, no path discovery
+#     ./webscan-heavy.sh --no-dom https://app.example.com           # skip passive DOM-XSS sink scan
 #     ./webscan-heavy.sh --active https://app.example.com           # + safe injection indicators
 #     ./webscan-heavy.sh --cookie "session=abc" --active https://app/  # authenticated scan
 #     ./webscan-heavy.sh --header "Authorization: Bearer X" https://api/
@@ -32,6 +39,7 @@ MAXPAGES=60
 WORDLIST=""
 DO_BRUTE=1
 DO_ACTIVE=0
+DO_DOM=1
 DO_NUCLEI=0
 COOKIE=""
 HEADER=""
@@ -64,6 +72,7 @@ while [[ $# -gt 0 ]]; do
         -w|--wordlist) WORDLIST="${2:?}"; shift 2 ;;
         --no-brute)   DO_BRUTE=0; shift ;;
         --active)     DO_ACTIVE=1; shift ;;
+        --no-dom)     DO_DOM=0; shift ;;
         --nuclei)     DO_NUCLEI=1; shift ;;
         --cookie)     COOKIE="${2:?}"; shift 2 ;;
         --header)     HEADER="${HEADER}${2:?}"$'\n'; shift 2 ;;
@@ -119,6 +128,91 @@ WORDS=["admin","login","administrator","api","api/v1","api/v2","config","config.
        ".git/HEAD",".env",".svn/entries","wp-admin","wp-login.php","phpmyadmin","server-status","actuator",
        "actuator/health","swagger","swagger-ui.html","openapi.json","robots.txt","sitemap.xml","test","dev",
        "staging","old","tmp","uploads","console","debug","status",".DS_Store","web.config","dump.sql"]
+
+DO_DOM = os.environ.get("DO_DOM","1")=="1"
+js_libs=[]; dom_xss=[]; comments=[]; dirlist=[]; debug_pages=[]; products=[]; sourcemaps=[]
+
+# ---- retire.js-style JS library -> known-vuln CVE map (offline, conservative) ----
+JS_LIB_RE=[("jquery", r"jquery[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("jquery-ui", r"jquery-ui[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("angular", r"angular(?:js)?[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("bootstrap", r"bootstrap[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("lodash", r"lodash[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("vue", r"vue[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("handlebars", r"handlebars[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("moment", r"moment[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)"),
+           ("dompurify", r"(?:dompurify|purify)[.-]([0-9]+\.[0-9]+(?:\.[0-9]+)?)")]
+def _vt(v):
+    n=[int(x) for x in re.findall(r"\d+", v)[:3]]
+    while len(n)<3: n.append(0)
+    return tuple(n)
+def js_cves(lib, ver):
+    try: t=_vt(ver)
+    except Exception: return []
+    out=[]
+    if lib=="jquery":
+        if t<(1,9,0): out.append("CVE-2012-6708 (jQuery <1.9 selector XSS)")
+        if t<(3,5,0): out.append("CVE-2020-11022/11023 (jQuery <3.5.0 htmlPrefilter XSS)")
+    if lib=="jquery-ui" and t<(1,12,0): out.append("CVE-2016-7103 (jQuery UI <1.12 dialog XSS)")
+    if lib=="bootstrap":
+        if t<(3,4,1): out.append("CVE-2018-14040/14041/14042 (Bootstrap 3 XSS)")
+        if (4,0,0)<=t<(4,3,1): out.append("CVE-2019-8331 (Bootstrap 4 tooltip XSS)")
+    if lib=="lodash":
+        if t<(4,17,12): out.append("CVE-2019-10744 (lodash prototype pollution)")
+        if t<(4,17,21): out.append("CVE-2021-23337 (lodash template command injection)")
+    if lib=="angular" and t<(1,8,0): out.append("AngularJS 1.x multiple sandbox/XSS CVEs")
+    if lib=="handlebars" and t<(4,7,7): out.append("CVE-2019-19919/20920 (Handlebars prototype pollution/RCE)")
+    if lib=="moment" and t<(2,29,4): out.append("CVE-2022-31129 (moment ReDoS)")
+    if lib=="dompurify" and t<(2,0,17): out.append("CVE-2020-26870 (DOMPurify mXSS bypass)")
+    return out
+def detect_js_lib(text, where):
+    for lib,rx in JS_LIB_RE:
+        for m in re.finditer(rx, text or "", re.I):
+            ver=m.group(1)
+            if (lib,ver) in [(j["lib"],j["version"]) for j in js_libs]: continue
+            js_libs.append({"lib":lib,"version":ver,"cves":js_cves(lib,ver),"where":where})
+
+# ---- passive DOM-XSS: a tainted source AND an HTML/exec sink in one file -----
+DOM_SOURCES=re.compile(r"location\.(?:hash|search|href|pathname)|document\.(?:URL|documentURI|referrer|cookie)|window\.name|\.referrer\b")
+DOM_SINKS=re.compile(r"\.innerHTML\s*=|\.outerHTML\s*=|document\.write(?:ln)?\(|\.insertAdjacentHTML\(|(?<![.\w])eval\(|new Function\(|\.srcdoc\s*=|setTimeout\(\s*[\"'`]|setInterval\(\s*[\"'`]")
+def scan_dom(text, where):
+    if not DO_DOM or not text or where in [d["where"] for d in dom_xss]: return
+    if DOM_SOURCES.search(text):
+        s=DOM_SINKS.search(text)
+        if s: dom_xss.append({"where":where,"sink":s.group(0).strip()[:40]})
+
+# ---- directory listing / HTML comments / verbose-error disclosure ------------
+def scan_dirlist(text, url):
+    if text and re.search(r"<title>\s*Index of /|<h1>\s*Index of /|Directory listing for ", text, re.I) and url not in dirlist:
+        dirlist.append(url)
+COMMENT_KW=re.compile(r"TODO|FIXME|HACK|XXX|BUG|pass(?:word|wd)|secret|api[_-]?key|internal|debug|backdoor|username|localhost|staging|do not", re.I)
+def scan_comments(text, where):
+    for c in re.findall(r"<!--(.*?)-->", text or "", re.S):
+        c=c.strip()
+        if c and COMMENT_KW.search(c) and len(comments)<20:
+            comments.append({"where":where,"comment":c[:160]})
+DEBUG_RE=[(r"Werkzeug Debugger|werkzeug\.debug","Werkzeug debugger"),(r"Whoops, looks like","Whoops error page"),
+          (r"Traceback \(most recent call last\)","Python traceback"),
+          (r"You're seeing this error because you have <code>DEBUG|Django Version","Django debug page"),
+          (r"Server Error in .{0,40}Application|ASP\.NET is configured to show","ASP.NET detailed error"),
+          (r"Fatal error: |Warning: .{0,60} on line \d+","PHP error/warning"),
+          (r"Action Controller: Exception|ActionController::","Rails error page")]
+def scan_debug(text, where):
+    for rx,nm in DEBUG_RE:
+        if re.search(rx, text or "", re.I) and nm not in [d["type"] for d in debug_pages]:
+            debug_pages.append({"where":where,"type":nm})
+def scan_sourcemap(text, where):
+    if text and re.search(r"//[#@]\s*sourceMappingURL=", text) and where not in sourcemaps:
+        sourcemaps.append(where)
+
+# ---- server/CMS product fingerprint -> products[] (graph/vulndb anchor) ------
+CMS_RE=[(r"wp-content|wp-includes|/wp-json","WordPress"),(r"Drupal\.settings|/sites/default/files/","Drupal"),
+        (r"/media/jui/|Joomla!","Joomla"),(r"/typo3conf/","TYPO3"),(r"content/themes/.*?ghost|ghost-url","Ghost"),
+        (r"/_next/static/","Next.js"),(r"__NUXT__","Nuxt.js"),(r"data-reactroot","React"),(r"ng-version=","Angular")]
+def addprod(name,ver,src):
+    name=(name or "").strip()
+    if not name or (name.lower(),ver) in [(p["product"].lower(),p["version"]) for p in products]: return
+    products.append({"product":name,"version":ver,"source":src})
 
 def fetch(url, method="GET", data=None, ctype=None):
     try:
@@ -184,14 +278,18 @@ while queue and n<MAXPAGES:
     if st==0: continue
     n+=1; pages.append({"url":url,"status":st})
     scan_secrets(body, url)
+    scan_dirlist(body, url); scan_debug(body, url)
+    if "html" in hd.get("Content-Type",""):
+        scan_comments(body, url); scan_dom(body, url); scan_sourcemap(body, url); detect_js_lib(body, url)
     if d<DEPTH and "text/html" in hd.get("Content-Type",""):
         for link in extract(url, body):
             if same_origin(link) and link not in seen and len(seen)<MAXPAGES*3:
                 seen.add(link); queue.append((link, d+1))
-# fetch JS to mine more endpoints + scan for secrets
+# fetch JS to mine more endpoints + scan for secrets / libs / DOM sinks / maps
 for j in list(js_files)[:20]:
     _,_,jb,_=fetch(j)
     scan_secrets(jb, j)
+    detect_js_lib(j, j); detect_js_lib(jb, j); scan_dom(jb, j); scan_sourcemap(jb, j)
     for m in re.findall(r"""["'](/[A-Za-z0-9_\-/]+(?:\?[^"']*)?)["']""", jb):
         if "/" in m and len(m)>3: endpoints.add(urllib.parse.urljoin(origin,m))
 
@@ -203,6 +301,24 @@ if "content-security-policy" not in H: problems.append("missing Content-Security
 if "x-content-type-options" not in H: problems.append("missing X-Content-Type-Options")
 if "x-frame-options" not in H and "frame-ancestors" not in H.get("content-security-policy",""): problems.append("clickjacking: no X-Frame-Options/frame-ancestors")
 if H.get("server","") and re.search(r"\d+\.\d+", H.get("server","")): problems.append("version disclosure in Server: "+H["server"])
+# CSP deep grading (when a policy is present)
+_csp=H.get("content-security-policy","").lower()
+if _csp:
+    if re.search(r"script-src[^;]*'unsafe-inline'",_csp): problems.append("CSP: script-src allows 'unsafe-inline'")
+    if re.search(r"script-src[^;]*'unsafe-eval'",_csp): problems.append("CSP: script-src allows 'unsafe-eval'")
+    if re.search(r"(script-src|default-src)[^;]*[^a-z-]\*",_csp): problems.append("CSP: wildcard * source in script-src/default-src")
+    if "base-uri" not in _csp: problems.append("CSP: no base-uri (base-tag injection)")
+    if "object-src" not in _csp and "default-src" not in _csp: problems.append("CSP: no object-src (plugin/embed vector)")
+# product / CMS fingerprint -> products[]
+_mv=re.match(r"([A-Za-z][\w.+-]*?)/([0-9][\w.]*)", H.get("server",""))
+if _mv: addprod(_mv.group(1),_mv.group(2),"server")
+_mp=re.search(r"([A-Za-z][\w.+-]*?)[/ ]([0-9][\w.]*)", H.get("x-powered-by",""))
+if _mp: addprod(_mp.group(1),_mp.group(2),"x-powered-by")
+for _rx,_nm in CMS_RE:
+    if re.search(_rx, body or "", re.I): addprod(_nm,"","body")
+_gm=re.search(r"<meta[^>]+name=[\"']generator[\"'][^>]+content=[\"']([^\"']+)", body or "", re.I)
+if _gm: addprod(_gm.group(1).strip().split("/")[0].split()[0] if _gm.group(1).strip() else _gm.group(1),"","generator")
+detect_js_lib(body or "", TARGET)
 # CORS
 _,ch,_,_=fetch(TARGET)
 cs,chd,_,_=0,{},"",""
@@ -313,9 +429,22 @@ elif DO_NUCLEI:
 
 if secrets: problems.append("exposed secrets/keys: "+"; ".join(sorted(secrets))[:240])
 
+# ---- fold the passive-depth findings into problems[] ----
+for j in js_libs:
+    if j["cves"]: problems.append("vulnerable JS library %s %s: %s"%(j["lib"],j["version"],"; ".join(j["cves"])))
+if dom_xss: problems.append("DOM-XSS indicator: tainted source + HTML/exec sink co-occur in %d file(s) (passive; verify manually)"%len(dom_xss))
+if dirlist: problems.append("directory listing enabled: "+", ".join(dirlist[:6]))
+for d in debug_pages: problems.append("verbose error / debug disclosure: %s @ %s"%(d["type"],d["where"]))
+if comments: problems.append("%d HTML comment(s) with sensitive keywords (review)"%len(comments))
+if sourcemaps: problems.append("source map(s) referenced via sourceMappingURL in %d file(s)"%len(sourcemaps))
+
+best=products[0] if products else {"product":"","version":""}
 out={"tool":"webscan-heavy","host":base.netloc,"url":TARGET,"reachable":n>0,
      "pages_crawled":n,"forms":len(forms),"endpoints":len(endpoints),"params":sorted(params)[:50],
      "discovered":discovered,"js_files":len(js_files),"graphql":graphql,"swagger":swagger,"secrets":sorted(secrets),
+     "product":best["product"],"version":best["version"],"products":products,"js_libraries":js_libs,
+     "dom_xss":dom_xss,"directory_listing":dirlist,"debug_disclosure":debug_pages,
+     "html_comments":comments,"source_maps":sourcemaps,
      "xss_indicators":xss,"sqli_indicators":sqli,"ssti_indicators":ssti,
      "lfi_indicators":lfi,"redirect_indicators":redir,"nuclei":nuclei_hits,"problems":problems}
 print(json.dumps(out))
@@ -328,6 +457,8 @@ def f(k,v): print("    %-18s %s"%(k,v))
 print("\n== %s =="%o["url"])
 f("Reachable",o["reachable"]); f("Pages crawled",o["pages_crawled"]); f("Forms",o["forms"])
 f("Endpoints",o["endpoints"]); f("JS files",o["js_files"])
+if o.get("products"): f("Products",", ".join(p["product"]+(" "+p["version"] if p["version"] else "") for p in o["products"]))
+if o.get("js_libraries"): f("JS libs",", ".join("%s %s"%(j["lib"],j["version"]) for j in o["js_libraries"][:10]))
 if o.get("discovered"): f("Discovered",", ".join("%s(%s)"%(d["path"],d["code"]) for d in o["discovered"][:12]))
 if o.get("params"): f("Params",", ".join(o["params"][:15]))
 probs=o.get("problems",[])
@@ -339,7 +470,7 @@ else:
 for t in "${TARGETS[@]}"; do
     if ! scope_ok "$t"; then err "out of scope (per $SCOPE): $t — skipping"; EXIT_CODE=2; continue; fi
     out="$(TARGET="$t" DEPTH="$DEPTH" MAXPAGES="$MAXPAGES" TIMEOUT="$TIMEOUT" DO_BRUTE="$DO_BRUTE" \
-           DO_ACTIVE="$DO_ACTIVE" DO_NUCLEI="$DO_NUCLEI" COOKIE="$COOKIE" HEADER="$HEADER" \
+           DO_ACTIVE="$DO_ACTIVE" DO_DOM="$DO_DOM" DO_NUCLEI="$DO_NUCLEI" COOKIE="$COOKIE" HEADER="$HEADER" \
            WORDLIST="$WORDLIST" python3 -c "$ENGINE" 2>/dev/null)"
     [[ -z "$out" ]] && { err "scan failed for $t"; continue; }
     if [[ ${JSON} -eq 1 ]]; then printf '%s\n' "$out"; else printf '%s' "$out" | render; fi
