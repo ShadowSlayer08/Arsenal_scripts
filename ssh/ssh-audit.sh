@@ -75,8 +75,15 @@ WEAK ALGORITHMS FLAGGED (remote):
     Enc   *-cbc, arcfour*, 3des-*, none
     MAC   hmac-md5*, hmac-sha1*, umac-64*, *-96, *-etm excepted when sha2
 
+ALSO DETECTED (remote):
+    Terrapin prefix truncation (CVE-2023-48795) + strict-KEX support
+    CVE-2024-6387 (regreSSHion) version-range indicator
+    password auth enabled, RSA host key <2048-bit, accepted auth methods
+    product/version (feeds the offline vuln DB and the red-ribbon graph)
+
 NOTES:
     Read-only. Only probe servers you own or are authorized to test.
+    New checks reuse data already collected — no extra probing.
 EOF
 }
 
@@ -186,6 +193,62 @@ probe_host() {
     [[ -n "$w_enc" ]] && problems+=("weak cipher: $w_enc")
     [[ -n "$w_mac" ]] && problems+=("weak MAC: $w_mac")
     echo "$banner" | grep -qiE 'openssh_[1-6]\.' && problems+=("old OpenSSH version: $banner")
+
+    # --- SSH version / product (feeds the offline vuln DB + CVE anchors) ------
+    local ssh_product="" ssh_version=""
+    if [[ "$banner" =~ OpenSSH_([0-9][0-9A-Za-z.]*) ]]; then
+        ssh_product="openssh"; ssh_version="${BASH_REMATCH[1]}"
+    elif [[ "$banner" =~ [Dd]ropbear_([0-9][0-9A-Za-z.]*) ]]; then
+        ssh_product="dropbear"; ssh_version="${BASH_REMATCH[1]}"
+    fi
+    # CVE-2024-6387 (regreSSHion): OpenSSH 8.5p1..9.7p1 on glibc. Version-based
+    # INDICATOR only — distros frequently backport the fix, so verify patch level.
+    if [[ "$ssh_product" == "openssh" && "$ssh_version" =~ ^([0-9]+)\.([0-9]+) ]]; then
+        local _mm
+        _mm=$(( ${BASH_REMATCH[1]} * 100 + ${BASH_REMATCH[2]} ))
+        (( _mm >= 805 && _mm <= 907 )) && \
+            problems+=("OpenSSH ${ssh_version} is within the CVE-2024-6387 (regreSSHion) affected range 8.5p1-9.7p1 — verify the distro patch level")
+    fi
+
+    # --- Terrapin prefix truncation (CVE-2023-48795) -------------------------
+    # Vulnerable iff the server offers ChaCha20-Poly1305, or a CBC cipher paired
+    # with an Encrypt-then-MAC MAC, AND does NOT advertise strict key exchange
+    # (kex-strict-s-v00@openssh.com). Derived from the lists already collected —
+    # no extra probing. Strict KEX, when present, fully mitigates the attack.
+    local strict_kex=0 terrapin=0
+    local tvec=()
+    { echo "$L_kex"; echo "$vv"; } | grep -qiE 'kex-strict-s-v00@openssh\.com' && strict_kex=1
+    echo "$L_enc" | grep -qiE 'chacha20-poly1305@openssh\.com' && tvec+=("chacha20-poly1305")
+    if echo "$L_enc" | grep -qiE '\-cbc' && echo "$L_mac" | grep -qiE '\-etm@'; then tvec+=("cbc-etm"); fi
+    if [[ ${#tvec[@]} -gt 0 && $strict_kex -eq 0 ]]; then
+        terrapin=1
+        problems+=("Terrapin prefix truncation (CVE-2023-48795): offers $(IFS=,; echo "${tvec[*]}") without strict key exchange")
+    fi
+
+    # --- authentication methods the server will accept -----------------------
+    # Read from the same unauthenticated PreferredAuthentications=none attempt
+    # already made above; we never actually authenticate.
+    local auth_methods=""
+    auth_methods="$(echo "$vv" | grep -m1 'Authentications that can continue:' | sed 's/.*continue: *//' | tr -d '\r ')"
+    [[ -z "$auth_methods" ]] && auth_methods="$(echo "$vv" | grep -m1 -oE 'Permission denied \([a-z0-9,-]+\)' | sed -E 's/.*\(([a-z0-9,-]+)\)/\1/')"
+    if echo ",${auth_methods}," | grep -qiE ',password,'; then
+        problems+=("password authentication is enabled (prefer key-only auth)")
+    fi
+
+    # --- host-key types present + RSA key size -------------------------------
+    local hktypes=""
+    local _types=() f2 bits typ
+    for f2 in "${fps[@]:-}"; do
+        [[ -z "$f2" ]] && continue
+        bits="${f2%% *}"
+        typ="$(echo "$f2" | grep -oE '\([A-Za-z0-9-]+\)[[:space:]]*$' | tr -d '() ')"
+        [[ -n "$typ" ]] && _types+=("$typ")
+        if [[ "$typ" == "RSA" && "$bits" =~ ^[0-9]+$ ]] && (( bits < 2048 )); then
+            problems+=("RSA host key is ${bits}-bit (weak; use >=3072)")
+        fi
+    done
+    hktypes="$(printf '%s\n' "${_types[@]:-}" | grep -v '^$' | sort -u | paste -sd, -)"
+
     [[ ${#problems[@]} -gt 0 ]] && EXIT_CODE=1
 
     if [[ ${JSON} -eq 1 ]]; then
@@ -194,18 +257,27 @@ probe_host() {
             [[ $first -eq 0 ]] && pj+=","; pj+="\"$(jesc "$p")\""; first=0; done
         printf '{"tool":"ssh-audit","host":"%s","port":"%s","reachable":true,"banner":"%s",' \
             "$(jesc "$host")" "$(jesc "$port")" "$(jesc "$banner")"
-        printf '"kex":"%s","host_key_algos":"%s","ciphers":"%s","macs":"%s","problems":[%s]}\n' \
-            "$(jesc "$L_kex")" "$(jesc "$L_hk")" "$(jesc "$L_enc")" "$(jesc "$L_mac")" "$pj"
+        printf '"product":"%s","version":"%s","auth_methods":"%s","host_key_types":"%s",' \
+            "$(jesc "$ssh_product")" "$(jesc "$ssh_version")" "$(jesc "$auth_methods")" "$(jesc "$hktypes")"
+        printf '"kex":"%s","host_key_algos":"%s","ciphers":"%s","macs":"%s",' \
+            "$(jesc "$L_kex")" "$(jesc "$L_hk")" "$(jesc "$L_enc")" "$(jesc "$L_mac")"
+        printf '"strict_kex":%s,"terrapin":%s,"problems":[%s]}\n' \
+            "$([[ $strict_kex -eq 1 ]] && echo true || echo false)" \
+            "$([[ $terrapin -eq 1 ]] && echo true || echo false)" "$pj"
         return
     fi
 
     section "${host}:${port}"
     field "Banner" "${banner:-?}"
+    field "Version"   "${ssh_product:+$ssh_product }${ssh_version:-?}"
+    field "Auth"      "${auth_methods:-?}"
     local f; for f in "${fps[@]:-}"; do [[ -n "$f" ]] && field "Fingerprint" "$f"; done
+    field "Host-key types" "${hktypes:-?}"
     field "KEX"       "${L_kex:-?}"
     field "Host keys" "${L_hk:-?}"
     field "Ciphers"   "${L_enc:-?}"
     field "MACs"      "${L_mac:-?}"
+    field "Strict KEX" "$([[ $strict_kex -eq 1 ]] && echo yes || echo 'no — Terrapin-relevant')"
     if [[ ${#problems[@]} -eq 0 ]]; then ok "no weak algorithms detected"
     else local p; for p in "${problems[@]}"; do warn "$p"; done; fi
 }
