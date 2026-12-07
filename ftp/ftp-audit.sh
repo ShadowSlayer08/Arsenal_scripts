@@ -10,9 +10,13 @@
 #                               flags cleartext-only servers
 #     * FTPS certificate       — negotiated, cert present (cross-ref ssl-audit)
 #     * FTP bounce / FXP       — PORT-to-third-host bounce exposure (nmap ftp-bounce)
+#     * anon writable dir      — MLST perm= facts (control channel only; NO upload)
+#     * FEAT grading           — PROT/CCC/MLST; AUTH-TLS-offered-but-not-enforced,
+#                               data-channel-cleartext (no PROT), control downgrade (CCC)
+#     * SITE surface           — advertised SITE commands (e.g. SITE EXEC); read-only
 #     * known backdoors/RCE    — vsFTPd 2.3.4 CVE-2011-2523, ProFTPD mod_copy
-#                               CVE-2015-3306 (flagged by version; active NSE
-#                               trigger is opt-in via --nse-intrusive)
+#                               CVE-2015-3306, Serv-U CVE-2024-28995 (KEV) — flagged by
+#                               version; active NSE trigger is opt-in via --nse-intrusive
 #   Default engine is nmap NSE; a self-contained python3 engine is the fallback.
 #   AUTHORIZED USE ONLY.
 # =============================================================================
@@ -105,7 +109,9 @@ else err "need nmap or python3"; exit 2; fi
 
 # ---- embedded python3 FTP engine (banner, FEAT, AUTH TLS, anon login) -------
 read -r -d '' FTP_PY <<'PYEOF' || true
-import sys, socket, ssl
+import sys, socket, ssl, re
+try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+except Exception: pass
 host=sys.argv[1]; port=int(sys.argv[2]); timeout=float(sys.argv[3])
 implicit = (port==990)
 
@@ -156,15 +162,18 @@ if implicit:
 banner=recv(s)
 out("BANNER", banner.split("\n")[0].strip())
 
-# FEAT: enumerate extensions (AUTH TLS/SSL, PBSZ, PROT, MLST, EPSV, SIZE, REST)
+# FEAT: enumerate extensions (AUTH TLS/SSL, PBSZ, PROT, CCC, MLST, EPSV, SIZE, REST)
 send(s,"FEAT"); feat=recv(s)
-auth_tls=False
+auth_tls=False; caps=set()
 for line in feat.split("\n"):
     f=line.strip().upper()
     if f[:3].isdigit(): f=f[4:].strip() if len(f)>4 else f
     if not f or f.startswith("211"): continue
     out("FEAT", f)
     if f.startswith("AUTH") and ("TLS" in f or "SSL" in f): auth_tls=True
+    for cap in ("PROT","PBSZ","CCC","MLST","MLSD","REST","SIZE","EPSV","UTF8"):
+        if f.startswith(cap): caps.add(cap)
+out("FEAT_CAPS", ",".join(sorted(caps)))
 
 # if FEAT hid it, confirm explicit TLS by trying AUTH TLS (no data channel used)
 if not implicit and not auth_tls:
@@ -179,7 +188,7 @@ if not implicit and not auth_tls:
         except Exception: pass
 out("AUTH_TLS","yes" if (auth_tls or implicit) else "no")
 
-# anonymous login (read-only: PWD then QUIT, nothing is written)
+# anonymous login (read-only: metadata/command-surface only; nothing is written)
 send(s,"USER anonymous"); u=recv(s); uc=code(u)
 anon="no"
 if uc in ("331","332"):
@@ -193,6 +202,25 @@ if uc in ("331","332"):
 elif uc=="230":
     anon="yes"
 out("ANON", anon)
+
+# post-login, read-only surface mapping (metadata + advertised commands; no file ops)
+if anon=="yes":
+    # MLST reads directory FACTS on the control channel (no data connection, no upload).
+    # perm= letters a/c/d/f/m/p/w imply the anon account can write/modify/delete.
+    try:
+        send(s,"MLST"); ml=recv(s)
+        mp=re.search(r"perm=([A-Za-z]+)", ml)
+        if mp:
+            perm=mp.group(1).lower(); out("PERM", perm)
+            if any(ch in perm for ch in "acdfmpw"): out("WRITABLE","yes")
+    except Exception: pass
+    # SITE HELP lists server-specific SITE commands (surface only; nothing executed)
+    try:
+        send(s,"SITE HELP"); sh=recv(s)
+        words=set(w for w in re.findall(r"[A-Z]{3,}", sh.upper())
+                  if w not in ("SITE","HELP","THE","FOLLOWING","COMMANDS","RECOGNIZED","ARE","AND"))
+        if words: out("SITE_CMDS", ",".join(sorted(words))[:300])
+    except Exception: pass
 try: send(s,"QUIT"); recv(s)
 except Exception: pass
 PYEOF
@@ -210,6 +238,25 @@ flag_ftp_cves() {  # <banner>
         v="$(echo "$b" | grep -oiE 'proftpd[ _]?[0-9][0-9.a-z]*' | grep -oiE '1\.3\.[0-9][0-9a-z]*' | head -1)"
         echo "$v" | grep -qiE '^1\.3\.5$|^1\.3\.6rc[0-9]' && \
             PROBLEMS+=("ProFTPD ${v} — CVE-2015-3306 mod_copy unauth file read/write RCE (SITE CPFR/CPTO); verify with cve-lookup")
+    fi
+    # SolarWinds Serv-U — CVE-2024-28995 (unauth directory traversal / arbitrary file read, KEV)
+    if echo "$b" | grep -qiE 'serv-?u'; then
+        v="$(echo "$b" | grep -oiE '[0-9]+\.[0-9]+[0-9.]*' | head -1)"
+        PROBLEMS+=("Serv-U ${v:-?} — if <= 15.4.2 HF1 see CVE-2024-28995 (unauth path traversal/file read, KEV); verify with cve-lookup")
+    fi
+}
+
+# ---- banner -> product/version (feeds cve-lookup / vulndb / the graph) ------
+FTP_PRODUCT=""; FTP_VERSION=""
+parse_ftp_product() {  # <banner>
+    local b="$1"
+    FTP_PRODUCT=""; FTP_VERSION=""
+    if   echo "$b" | grep -qiE 'vsftpd';      then FTP_PRODUCT="vsftpd";          FTP_VERSION="$(echo "$b" | grep -oiE 'vsftpd[ _]?[0-9][0-9.]*' | grep -oE '[0-9][0-9.]*' | head -1)"
+    elif echo "$b" | grep -qiE 'proftpd';     then FTP_PRODUCT="proftpd";         FTP_VERSION="$(echo "$b" | grep -oiE '1\.3\.[0-9][0-9a-z]*' | head -1)"
+    elif echo "$b" | grep -qiE 'pure-?ftpd';  then FTP_PRODUCT="pure-ftpd";       FTP_VERSION="$(echo "$b" | grep -oiE '[0-9]+\.[0-9]+[0-9.a-z]*' | head -1)"
+    elif echo "$b" | grep -qiE 'filezilla';   then FTP_PRODUCT="filezilla server";FTP_VERSION="$(echo "$b" | grep -oiE '[0-9]+\.[0-9]+[0-9.]*' | head -1)"
+    elif echo "$b" | grep -qiE 'serv-?u';     then FTP_PRODUCT="serv-u";          FTP_VERSION="$(echo "$b" | grep -oiE '[0-9]+\.[0-9]+[0-9.]*' | head -1)"
+    elif echo "$b" | grep -qiE 'microsoft ftp'; then FTP_PRODUCT="microsoft ftp"; FTP_VERSION="$(echo "$b" | grep -oiE '[0-9]+\.[0-9]+' | head -1)"
     fi
 }
 
@@ -233,6 +280,7 @@ nse_probe() {  # <host> <port>
 py_probe() {  # <host> <port>
     local host="$1" port="$2" k v
     PY_BANNER=""; PY_ANON=""; PY_AUTHTLS=""; PY_IMPLICIT=""; PY_TLS=""; PY_SYST=""; PY_DEAD=1
+    PY_CAPS=""; PY_PERM=""; PY_WRITABLE=""; PY_SITE=""
     while IFS=$'\t' read -r k v; do
         case "$k" in
             BANNER)       PY_BANNER="$v"; PY_DEAD=0 ;;
@@ -241,6 +289,10 @@ py_probe() {  # <host> <port>
             IMPLICIT_TLS) PY_IMPLICIT="$v" ;;
             TLS_VERSION)  PY_TLS="$v" ;;
             SYST)         PY_SYST="$v" ;;
+            FEAT_CAPS)    PY_CAPS="$v" ;;
+            PERM)         PY_PERM="$v" ;;
+            WRITABLE)     PY_WRITABLE="$v" ;;
+            SITE_CMDS)    PY_SITE="$v" ;;
             ERR)          PROBLEMS+=("probe error: $v") ;;
         esac
     done < <(python3 -I -c "$FTP_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)
@@ -256,6 +308,7 @@ audit_target() {
     local banner="" anon="" authtls="" tls="" syst="" reachable="true"
     NSE_BANNER=""; NSE_ANON=""; NSE_AUTHTLS=""
     PY_BANNER=""; PY_ANON=""; PY_AUTHTLS=""; PY_IMPLICIT=""; PY_TLS=""; PY_SYST=""; PY_DEAD=1
+    PY_CAPS=""; PY_PERM=""; PY_WRITABLE=""; PY_SITE=""
 
     if [[ "$ENGINE" == "nmap" ]]; then
         nse_probe "$host" "$port"
@@ -289,6 +342,21 @@ audit_target() {
         PROBLEMS+=("no explicit AUTH TLS/SSL — credentials & data sent in cleartext")
     fi
     flag_ftp_cves "$banner"
+    parse_ftp_product "$banner"
+
+    # anonymous writable directory (from MLST perm facts; no upload was performed)
+    [[ "$PY_WRITABLE" == "yes" ]] && PROBLEMS+=("anonymous account can write/modify a directory (MLST perm=${PY_PERM:-?}; no upload attempted)")
+    # FTPS available but not enforced — we completed a cleartext login though TLS is offered
+    [[ "$authtls" == "yes" && "$anon" == "yes" && "$port" != "990" ]] && PROBLEMS+=("FTPS available but cleartext login still permitted (AUTH TLS not enforced)")
+    # data-channel / downgrade posture from FEAT capabilities
+    if [[ "$authtls" == "yes" && -n "$PY_CAPS" ]]; then
+        echo "$PY_CAPS" | grep -qiE '(^|,)PROT(,|$)' || PROBLEMS+=("AUTH TLS offered but PROT not advertised (data channel may stay cleartext)")
+    fi
+    echo "$PY_CAPS" | grep -qiE '(^|,)CCC(,|$)' && PROBLEMS+=("CCC advertised: control channel can be downgraded to cleartext mid-session")
+    # weak control-channel TLS version
+    echo "$tls" | grep -qiE 'TLSv1($|\.0)|TLSv1\.1|SSLv' && PROBLEMS+=("weak control-channel TLS: $tls")
+    # dangerous SITE command surface
+    echo "$PY_SITE" | grep -qiE '(^|,)EXEC(,|$)' && PROBLEMS+=("SITE EXEC advertised (command-execution surface; verify authorization)")
 
     [[ ${#PROBLEMS[@]} -gt 0 ]] && EXIT_CODE=1
 
@@ -298,16 +366,21 @@ audit_target() {
             [[ $first -eq 0 ]] && pj+=","; pj+="\"$(jesc "$p")\""; first=0; done
         printf '{"tool":"ftp-audit","host":"%s","port":"%s","reachable":true,"engine":"%s",' \
             "$(jesc "$host")" "$(jesc "$port")" "$ENGINE"
-        printf '"banner":"%s","anonymous":"%s","auth_tls":"%s","tls":"%s","syst":"%s","problems":[%s]}\n' \
-            "$(jesc "$banner")" "$(jesc "$anon")" "$(jesc "$authtls")" "$(jesc "$tls")" "$(jesc "$syst")" "$pj"
+        printf '"banner":"%s","product":"%s","version":"%s","anonymous":"%s","auth_tls":"%s","tls":"%s",' \
+            "$(jesc "$banner")" "$(jesc "$FTP_PRODUCT")" "$(jesc "$FTP_VERSION")" "$(jesc "$anon")" "$(jesc "$authtls")" "$(jesc "$tls")"
+        printf '"syst":"%s","feat_caps":"%s","writable":"%s","perm":"%s","site_commands":"%s","problems":[%s]}\n' \
+            "$(jesc "$syst")" "$(jesc "$PY_CAPS")" "$(jesc "${PY_WRITABLE:-no}")" "$(jesc "$PY_PERM")" "$(jesc "$PY_SITE")" "$pj"
         return
     fi
 
     section "${host}:${port}  (engine: ${ENGINE})"
     field "Banner"   "${banner:-?}"
+    [[ -n "$FTP_PRODUCT" ]] && field "Product" "${FTP_PRODUCT}${FTP_VERSION:+ $FTP_VERSION}"
     field "Anonymous" "${anon:-?}"
     field "AUTH TLS" "${authtls:-?}"
     [[ -n "$tls" ]]  && field "TLS" "$tls"
+    [[ -n "$PY_CAPS" ]] && field "FEAT caps" "$PY_CAPS"
+    [[ "$PY_WRITABLE" == "yes" ]] && field "Anon writable" "yes (perm=${PY_PERM})"
     [[ -n "$syst" ]] && field "SYST" "$syst"
     if [[ ${#PROBLEMS[@]} -eq 0 ]]; then ok "no issues detected"
     else local p; for p in "${PROBLEMS[@]}"; do warn "$p"; done; fi
