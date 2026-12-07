@@ -8,8 +8,13 @@
 #                                 v2c then v1; any reply == readable SNMP
 #     * version in use          — SNMPv1 / v2c (no auth, cleartext) vs v3 (USM)
 #     * v3 availability          — engine-ID discovery probe (Report PDU)
+#     * vendor/product          — sysObjectID + v3 engineID enterprise number ->
+#                                 vendor (Cisco/Microsoft/Net-SNMP/...) -> product
+#     * amplification           — readable v1/v2c flagged as a UDP reflection/
+#                                 amplification DDoS vector (GETBULK)
 #     * sysDescr highlights     — OS / device / software banner (→ cve-lookup)
-#     * info exposure           — system group readable (contact/location/name)
+#     * info exposure           — system group readable (contact/location/name);
+#                                 sysContact/sysLocation PII + sysUpTime staleness
 #     * writable-community risk — heuristic by default; opt-in no-op SET test
 #                                 (--write-test, needs snmpset). Net-SNMP <=5.8
 #                                 + RW == CVE-2020-15862 EXTEND-MIB root RCE.
@@ -133,6 +138,8 @@ else err "need nmap or python3"; exit 2; fi
 # ---- embedded python3 SNMP engine (BER GetRequest; v1/v2c + v3 discovery) ---
 read -r -d '' SNMP_PY <<'PYEOF' || true
 import sys, socket, struct, random
+try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+except Exception: pass
 host=sys.argv[1]; port=int(sys.argv[2]); timeout=float(sys.argv[3])
 communities=[c for c in sys.argv[4].split(",") if c]
 OIDS=[("sysDescr","1.3.6.1.2.1.1.1.0"),("sysObjectID","1.3.6.1.2.1.1.2.0"),
@@ -305,19 +312,48 @@ nse_probe() {  # <host> <port>
 py_probe() {  # <host> <port>
     local host="$1" port="$2" k a b
     PY_COMMS=""; PY_VER=""; PY_SYSDESCR=""; PY_SYSNAME=""; PY_SYSLOC=""; PY_V3=""; PY_DEAD=1
+    PY_SYSOID=""; PY_UPTIME=""; PY_CONTACT=""
     while IFS=$'\t' read -r k a b; do
         case "$k" in
             COMMUNITY_OK) PY_COMMS="${PY_COMMS:+$PY_COMMS,}$a"; PY_VER="$b"; PY_DEAD=0 ;;
             SYS)
                 case "$a" in
-                    sysDescr)   PY_SYSDESCR="$b" ;;
-                    sysName)    PY_SYSNAME="$b" ;;
+                    sysDescr)    PY_SYSDESCR="$b" ;;
+                    sysObjectID) PY_SYSOID="$b" ;;
+                    sysUpTime)   PY_UPTIME="$b" ;;
+                    sysContact)  PY_CONTACT="$b" ;;
+                    sysName)     PY_SYSNAME="$b" ;;
                     sysLocation) PY_SYSLOC="$b" ;;
                 esac ;;
             V3)   PY_V3="$a"; PY_DEAD=0 ;;
             DEAD) PY_DEAD=1 ;;
         esac
     done < <(python3 -I -c "$SNMP_PY" "$host" "$port" "$TIMEOUT" "$COMMUNITIES" 2>/dev/null)
+}
+
+# ---- sysObjectID / engineID enterprise-number -> vendor --------------------
+snmp_vendor() {  # <sysObjectID or bare enterprise number>
+    local oid="$1" ent=""
+    [[ "$oid" =~ ^1\.3\.6\.1\.4\.1\.([0-9]+) ]] && ent="${BASH_REMATCH[1]}"
+    [[ -z "$ent" && "$oid" =~ ^[0-9]+$ ]] && ent="$oid"
+    case "$ent" in
+        9)     echo "Cisco" ;;
+        311)   echo "Microsoft" ;;
+        8072)  echo "Net-SNMP" ;;
+        2021)  echo "Net-SNMP (UCD)" ;;
+        318)   echo "APC" ;;
+        11)    echo "HP/HPE" ;;
+        674)   echo "Dell" ;;
+        2636)  echo "Juniper" ;;
+        789)   echo "NetApp" ;;
+        6876)  echo "VMware" ;;
+        14988) echo "MikroTik" ;;
+        2011)  echo "Huawei" ;;
+        4526)  echo "Netgear" ;;
+        25506) echo "H3C" ;;
+        12356) echo "Fortinet" ;;
+        *)     echo "" ;;
+    esac
 }
 
 # ---- sysDescr -> known-vuln hints ------------------------------------------
@@ -369,8 +405,10 @@ audit_target() {
 
     PROBLEMS=()
     local comms="" ver="" sysdescr="" sysname="" sysloc="" v3="" reachable="true" rw=""
+    local syscontact="" sysoid="" uptime="" vendor="" product="" version=""
     NSE_COMMS=""; NSE_SYSDESCR=""
     PY_COMMS=""; PY_VER=""; PY_SYSDESCR=""; PY_SYSNAME=""; PY_SYSLOC=""; PY_V3=""; PY_DEAD=1
+    PY_SYSOID=""; PY_UPTIME=""; PY_CONTACT=""
 
     # onesixtyone (preferred) can accelerate/augment community guessing
     if have onesixtyone; then
@@ -383,13 +421,34 @@ audit_target() {
         nse_probe "$host" "$port"
         [[ -n "$NSE_COMMS" ]] && comms="${comms:+$comms,}$NSE_COMMS"
         sysdescr="$NSE_SYSDESCR"
-        [[ -z "$comms" && -z "$sysdescr" ]] && reachable="false"
+        # the python engine also runs (when present) to add the structured system
+        # group (sysObjectID/UpTime/Contact) + v3 discovery that NSE text omits
+        if have python3; then
+            py_probe "$host" "$port"
+            [[ -n "$PY_COMMS" ]] && comms="${comms:+$comms,}$PY_COMMS"
+            [[ -z "$ver" ]] && ver="$PY_VER"
+            [[ -z "$sysdescr" ]] && sysdescr="$PY_SYSDESCR"
+            sysname="$PY_SYSNAME"; sysloc="$PY_SYSLOC"; syscontact="$PY_CONTACT"
+            sysoid="$PY_SYSOID"; uptime="$PY_UPTIME"; v3="$PY_V3"
+            [[ ${PY_DEAD} -eq 0 ]] && reachable="true"
+        fi
+        [[ -z "$comms" && -z "$sysdescr" && -z "$v3" ]] && reachable="false"
     else
         py_probe "$host" "$port"
         [[ -n "$PY_COMMS" ]] && comms="${comms:+$comms,}$PY_COMMS"
         ver="$PY_VER"; sysdescr="$PY_SYSDESCR"; sysname="$PY_SYSNAME"; sysloc="$PY_SYSLOC"; v3="$PY_V3"
+        syscontact="$PY_CONTACT"; sysoid="$PY_SYSOID"; uptime="$PY_UPTIME"
         [[ ${PY_DEAD} -eq 1 ]] && reachable="false"
     fi
+    # vendor / product from sysObjectID (zero extra traffic) or the v3 engineID
+    [[ -n "$sysoid" ]] && vendor="$(snmp_vendor "$sysoid")"
+    if [[ -z "$vendor" && "$v3" =~ engineID=([0-9a-fA-F]{8,}) ]]; then
+        local _f4="${BASH_REMATCH[1]:0:8}" _ent
+        _ent=$(( 0x${_f4} & 0x7fffffff ))
+        vendor="$(snmp_vendor "$_ent")"
+    fi
+    product="$vendor"
+    [[ "$sysdescr" =~ [Vv]ersion[[:space:]]+([0-9][0-9A-Za-z.()-]*) ]] && version="${BASH_REMATCH[1]}"
     # de-dup communities
     [[ -n "$comms" ]] && comms="$(printf '%s\n' "${comms//,/$'\n'}" | awk 'NF && !seen[$0]++' | paste -sd, -)"
 
@@ -410,6 +469,16 @@ audit_target() {
         PROBLEMS+=("readable community string(s): ${comms} (${ver:-v1/v2c} — no auth, cleartext)")
         echo ",$comms," | grep -qiE ",(${RW_LIKELY})," && \
             PROBLEMS+=("community in ${comms} matches a commonly read-write name — test write access (--write-test)")
+        # readable v1/v2c is a well-known UDP reflection/amplification DDoS source
+        PROBLEMS+=("readable v1/v2c SNMP is a UDP reflection/amplification DDoS vector (GETBULK) — restrict source IPs / disable public access")
+    fi
+    # system-group disclosure (readable once SNMP is open)
+    [[ -n "$syscontact" ]] && PROBLEMS+=("sysContact discloses contact info (possible PII): ${syscontact}")
+    [[ -n "$sysloc" ]] && PROBLEMS+=("sysLocation discloses site/infrastructure detail: ${sysloc}")
+    # sysUpTime staleness (timeticks = 1/100 s)
+    if [[ "$uptime" =~ ^[0-9]+$ ]]; then
+        local _days=$(( uptime / 100 / 86400 ))
+        [[ $_days -gt 365 ]] && PROBLEMS+=("sysUpTime ~${_days} days without reboot — likely missing kernel/firmware patches")
     fi
 
     # opt-in writable test
@@ -431,16 +500,21 @@ audit_target() {
             [[ $first -eq 0 ]] && pj+=","; pj+="\"$(jesc "$p")\""; first=0; done
         printf '{"tool":"snmp-audit","host":"%s","port":"%s","reachable":true,"engine":"%s",' \
             "$(jesc "$host")" "$(jesc "$port")" "$ENGINE"
-        printf '"communities":"%s","version":"%s","sysdescr":"%s","sysname":"%s","v3":"%s","problems":[%s]}\n' \
-            "$(jesc "$comms")" "$(jesc "$ver")" "$(jesc "$sysdescr")" "$(jesc "$sysname")" "$(jesc "$v3")" "$pj"
+        printf '"communities":"%s","version":"%s","vendor":"%s","product":"%s","sys_object_id":"%s",' \
+            "$(jesc "$comms")" "$(jesc "$ver")" "$(jesc "$vendor")" "$(jesc "$product")" "$(jesc "$sysoid")"
+        printf '"sysdescr":"%s","sysname":"%s","syscontact":"%s","syslocation":"%s","sysuptime":"%s","v3":"%s","problems":[%s]}\n' \
+            "$(jesc "$sysdescr")" "$(jesc "$sysname")" "$(jesc "$syscontact")" "$(jesc "$sysloc")" "$(jesc "$uptime")" "$(jesc "$v3")" "$pj"
         return
     fi
 
     section "${host}:${port}  (engine: ${ENGINE})"
     field "Communities" "${comms:-none}"
     [[ -n "$ver" ]]      && field "Version"  "$ver"
+    [[ -n "$vendor" ]]   && field "Vendor"   "${vendor}${version:+ (v$version)}"
+    [[ -n "$sysoid" ]]   && field "sysObjectID" "$sysoid"
     [[ -n "$sysdescr" ]] && field "sysDescr" "$sysdescr"
     [[ -n "$sysname" ]]  && field "sysName"  "$sysname"
+    [[ -n "$syscontact" ]] && field "sysContact" "$syscontact"
     [[ -n "$sysloc" ]]   && field "sysLocation" "$sysloc"
     field "SNMPv3"       "${v3:-not detected}"
     if [[ ${#PROBLEMS[@]} -eq 0 ]]; then ok "no issues detected"
