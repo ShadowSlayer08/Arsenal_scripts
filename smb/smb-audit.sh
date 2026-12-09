@@ -7,7 +7,11 @@
 #     * whether message signing is REQUIRED (SMB/NTLM-relay & MITM exposure)
 #     * whether a null (anonymous) or guest session is accepted
 #     * shares visible anonymously and which are readable / writable
-#     * host OS / domain / workgroup / FQDN
+#     * host OS / domain / workgroup / FQDN; plus, via an unauth NTLMSSP
+#       challenge (no creds): exact OS build + NetBIOS/DNS computer/domain/forest
+#     * ServerGUID + boot/uptime (SMB2 negotiate); SMB 3.1.1 + compression
+#       SMBGhost (CVE-2020-0796) precondition; NetBIOS MAC address
+#     * domain password policy (min length / complexity) via null-session SAMR
 #     * users enumerable over MS-RPC (SAMR QueryDisplayInfo / LSA RID cycling)
 #
 #   Default backend is nmap's smb-* NSE scripts (guaranteed present here). If
@@ -93,9 +97,12 @@ CHECKS & SEVERITY:
     smb-share-anon-writable     non-IPC\$ share writable anonymously .. CRITICAL
     smb-eol-os                  end-of-life Windows version .......... HIGH
     smb-rid-user-enum           users enumerable over MS-RPC ......... MEDIUM
+    smb-weak-pw-policy          domain min password length < 8 ....... MEDIUM
+    smb-stale-uptime            no reboot in >1y (unpatched) ......... MEDIUM
     smb-os-domain-disclosure    OS/domain/workgroup disclosed ........ INFO
     smb-vuln-ms17-010           EternalBlue (CVE-2017-0144) .......... CRITICAL
     smb-vuln-smbghost           SMBGhost (CVE-2020-0796) ............. CRITICAL
+    smb-smbghost-precondition   SMB 3.1.1 + compression (CVE-2020-0796) HIGH
 
 EXIT STATUS:
     0  no weaknesses found
@@ -279,6 +286,8 @@ PY
 # =============================================================================
 read -r -d '' NEG_PY <<'PY' || true
 import sys, socket, os, struct
+try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+except Exception: pass
 
 host = sys.argv[1]; port = int(sys.argv[2]); tmo = float(sys.argv[3])
 
@@ -303,7 +312,14 @@ def recv_nb(s):
 
 DIALECTS = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1"}
 
-# ---- SMB2 negotiate ----
+def smb2_header(cmd, mid):
+    # SMB2 sync header, CreditRequest=1, everything else zero
+    return (b"\xfeSMB" + struct.pack("<H", 64) + b"\x00\x00" + b"\x00\x00\x00\x00"
+            + struct.pack("<H", cmd) + struct.pack("<H", 1) + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00" + struct.pack("<Q", mid) + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00" + b"\x00" * 8 + b"\x00" * 16)
+
+# ---- SMB2 negotiate: dialect, signing, ServerGUID, boot/uptime ----
 try:
     h = (b"\xfeSMB" + struct.pack("<H", 64) + b"\x00\x00" + b"\x00\x00\x00\x00"
          + struct.pack("<H", 0) + b"\x00\x00" + b"\x00\x00\x00\x00"
@@ -322,8 +338,109 @@ try:
         rev = struct.unpack("<H", r[68:70])[0] if len(r) >= 70 else 0
         if rev in DIALECTS: emit("DIALECT", DIALECTS[rev])
         emit("SIGNING", "required" if (sec & 0x2) else "not_required")
+        if len(r) >= 120:                                  # ServerGuid + FILETIMEs
+            emit("SERVER_GUID", r[72:88].hex())
+            st = struct.unpack("<Q", r[104:112])[0]        # SystemTime
+            bt = struct.unpack("<Q", r[112:120])[0]        # ServerStartTime
+            if bt and st > bt:
+                emit("UPTIME_DAYS", str(int((st - bt) / 1e7 / 86400)))
 except Exception:
     pass
+
+# ---- unauth NTLMSSP: SMB2 SESSION_SETUP Type-1 -> parse the Type-2 CHALLENGE ----
+# Yields the exact OS build + NetBIOS/DNS computer/domain/forest, no credentials.
+NTLM_FLAGS = (0x00000001 | 0x00000004 | 0x00000200 | 0x00008000 | 0x00080000
+              | 0x00800000 | 0x02000000 | 0x20000000 | 0x80000000)
+def ntlm_type1():
+    return (b"NTLMSSP\x00" + struct.pack("<I", 1) + struct.pack("<I", NTLM_FLAGS)
+            + struct.pack("<HHI", 0, 0, 0) + struct.pack("<HHI", 0, 0, 0) + b"\x00" * 8)
+def ntlm_info():
+    try:
+        s = socket.create_connection((host, port), timeout=tmo); s.settimeout(tmo)
+    except Exception:
+        return
+    try:
+        dl = [0x0202, 0x0210, 0x0300, 0x0302]
+        nbody = (struct.pack("<H", 36) + struct.pack("<H", len(dl)) + struct.pack("<H", 1)
+                 + b"\x00\x00" + b"\x00\x00\x00\x00" + os.urandom(16) + b"\x00" * 8
+                 + b"".join(struct.pack("<H", d) for d in dl))
+        s.sendall(nb(smb2_header(0, 0) + nbody))
+        if not (len(recv_nb(s)) >= 4):
+            s.close(); return
+        t1 = ntlm_type1()
+        ss = (struct.pack("<H", 25) + b"\x00" + b"\x01" + struct.pack("<I", 0)
+              + struct.pack("<I", 0) + struct.pack("<H", 88) + struct.pack("<H", len(t1))
+              + struct.pack("<Q", 0) + t1)
+        s.sendall(nb(smb2_header(1, 1) + ss))
+        rs = recv_nb(s); s.close()
+    except Exception:
+        try: s.close()
+        except Exception: pass
+        return
+    idx = rs.find(b"NTLMSSP\x00")
+    if idx < 0: return
+    b = rs[idx:]
+    if len(b) < 48 or b[8:12] != b"\x02\x00\x00\x00":     # CHALLENGE_MESSAGE
+        return
+    flags = struct.unpack("<I", b[20:24])[0]
+    if (flags & 0x02000000) and len(b) >= 56:             # NEGOTIATE_VERSION -> OS build
+        emit("OS_BUILD", "%d.%d.%d" % (b[48], b[49], struct.unpack("<H", b[50:52])[0]))
+    ti_len = struct.unpack("<H", b[40:42])[0]
+    ti_off = struct.unpack("<I", b[44:48])[0]
+    ti = b[ti_off:ti_off + ti_len]
+    names = {1: "NB_COMPUTER", 2: "NB_DOMAIN", 3: "DNS_COMPUTER", 4: "DNS_DOMAIN", 5: "DNS_FOREST"}
+    i = 0
+    while i + 4 <= len(ti):
+        avid = struct.unpack_from("<H", ti, i)[0]; avlen = struct.unpack_from("<H", ti, i + 2)[0]; i += 4
+        val = ti[i:i + avlen]; i += avlen
+        if avid == 0: break
+        if avid in names:
+            try: emit(names[avid], val.decode("utf-16-le", "replace"))
+            except Exception: pass
+try: ntlm_info()
+except Exception: pass
+
+# ---- SMB 3.1.1 + compression -> SMBGhost (CVE-2020-0796) precondition ----
+def smbghost():
+    try:
+        dl = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]
+        dialects = b"".join(struct.pack("<H", d) for d in dl)
+        pa_data = struct.pack("<H", 1) + struct.pack("<H", 32) + struct.pack("<H", 0x0001) + os.urandom(32)
+        pa_ctx = struct.pack("<H", 0x0001) + struct.pack("<H", len(pa_data)) + b"\x00\x00\x00\x00" + pa_data
+        pa_ctx += b"\x00" * ((8 - (len(pa_ctx) % 8)) % 8)
+        co_data = struct.pack("<H", 3) + b"\x00\x00" + struct.pack("<I", 0) + struct.pack("<H", 1) + struct.pack("<H", 2) + struct.pack("<H", 3)
+        co_ctx = struct.pack("<H", 0x0003) + struct.pack("<H", len(co_data)) + b"\x00\x00\x00\x00" + co_data
+        contexts = pa_ctx + co_ctx
+        off_after = 64 + 36 + len(dialects)
+        pad = (8 - (off_after % 8)) % 8
+        neg_ctx_off = off_after + pad
+        body = (struct.pack("<H", 36) + struct.pack("<H", len(dl)) + struct.pack("<H", 1) + b"\x00\x00"
+                + b"\x00\x00\x00\x00" + os.urandom(16)
+                + struct.pack("<I", neg_ctx_off) + struct.pack("<H", 2) + b"\x00\x00"
+                + dialects + b"\x00" * pad + contexts)
+        s = socket.create_connection((host, port), timeout=tmo); s.settimeout(tmo)
+        s.sendall(nb(smb2_header(0, 0) + body))
+        r = recv_nb(s); s.close()
+    except Exception:
+        return
+    if len(r) < 128 or r[0:4] != b"\xfeSMB": return
+    if struct.unpack("<H", r[68:70])[0] != 0x0311:
+        emit("SMB311", "no"); return
+    emit("SMB311", "yes")
+    try:
+        ncount = struct.unpack("<H", r[70:72])[0]
+        off = struct.unpack("<I", r[124:128])[0]
+        for _ in range(ncount):
+            if off + 8 > len(r): break
+            ctype = struct.unpack_from("<H", r, off)[0]; dlen = struct.unpack_from("<H", r, off + 2)[0]
+            data = r[off + 8:off + 8 + dlen]
+            if ctype == 0x0003 and len(data) >= 2 and struct.unpack_from("<H", data, 0)[0] > 0:
+                emit("SMBGHOST", "precondition")
+            off += 8 + dlen; off += (8 - (off % 8)) % 8
+    except Exception:
+        pass
+try: smbghost()
+except Exception: pass
 
 # ---- SMB1 negotiate: is NT LM 0.12 accepted? ----
 try:
@@ -394,12 +511,25 @@ enrich_native() {
             si="$(cap rpcclient -N -U "" "$host" -c 'srvinfo' 2>/dev/null | head -2)"
             [[ -n "$si" ]] && OSV="$(printf '%s' "$si" | tail -1 | sed 's/^[[:space:]]*//')"
         fi
+        # domain password policy over the null session (SAMR getdompwinfo)
+        if [[ -z "$MIN_PW_LEN" ]]; then
+            local pw
+            pw="$(cap rpcclient -N -U "" "$host" -c 'getdompwinfo' 2>/dev/null)"
+            if [[ -n "$pw" ]]; then
+                MIN_PW_LEN="$(printf '%s' "$pw" | sed -n 's/.*min_password_length:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' | head -1)"
+                PW_COMPLEX="$(printf '%s' "$pw" | sed -n 's/.*password_properties:[[:space:]]*//p' | head -1)"
+            fi
+        fi
     fi
-    # nmblookup: NetBIOS workgroup
-    if have nmblookup && [[ -z "$WORKGROUP" ]]; then
-        local nb
-        nb="$(cap nmblookup -A "$host" 2>/dev/null | grep -i '<1e>\|<00> - <GROUP>' | head -1)"
-        [[ -n "$nb" ]] && WORKGROUP="$(printf '%s' "$nb" | awk '{print $1}')"
+    # nmblookup: NetBIOS workgroup + MAC address
+    if have nmblookup; then
+        local nbout
+        nbout="$(cap nmblookup -A "$host" 2>/dev/null)"
+        if [[ -z "$WORKGROUP" ]]; then
+            local nb; nb="$(printf '%s' "$nbout" | grep -i '<1e>\|<00> - <GROUP>' | head -1)"
+            [[ -n "$nb" ]] && WORKGROUP="$(printf '%s' "$nb" | awk '{print $1}')"
+        fi
+        [[ -z "$MAC_ADDR" ]] && MAC_ADDR="$(printf '%s' "$nbout" | sed -n 's/.*MAC Address = \([0-9A-Fa-f:-]\{1,\}\).*/\1/p' | head -1)"
     fi
     # netexec (nxc): authoritative signing / SMBv1 from its banner line
     if have nxc; then
@@ -425,6 +555,9 @@ audit_host() {
     local REACHABLE="no" SMBV1="" SIGNING="" SIGNING_TEXT="" ACCOUNT_USED=""
     local OSV="" OS_CPE="" COMPUTER="" DOMAIN="" FOREST="" FQDN="" WORKGROUP="" SYSTIME=""
     local NULL_SESSION="" GUEST_SESSION=""
+    local SERVER_GUID="" UPTIME_DAYS="" OS_BUILD=""
+    local DNS_COMPUTER="" DNS_DOMAIN="" DNS_FOREST="" SMB311="" SMBGHOST_PRE=""
+    local MIN_PW_LEN="" PW_COMPLEX="" MAC_ADDR=""
     local DIALECTS=() SHARES=() SHARE_NAMES=() USERS=() VULNS=()
     local problems=() checks=()
 
@@ -448,6 +581,12 @@ audit_host() {
         xml="$(nmap -Pn -n -sT -p "$port" --host-timeout "${TIMEOUT}s" \
                    -oX - --script "$scripts" "$host" 2>/dev/null)"
         kv="$(printf '%s' "$xml" | python3 -I -c "$PARSE_PY" "$port" 2>/dev/null)"
+        # the python negotiate engine ALSO runs under the nmap backend, to add the
+        # unauth NTLMSSP identity + ServerGUID/uptime + SMBGhost precondition nmap omits
+        if have python3; then
+            local negkv; negkv="$(python3 -I -c "$NEG_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)"
+            [[ -n "$negkv" ]] && kv="${kv}"$'\n'"${negkv}"
+        fi
     else
         kv="$(python3 -I -c "$NEG_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)"
         # a dialect or signing line implies the port answered SMB
@@ -475,6 +614,16 @@ audit_host() {
             SHARE)        SHARES+=("$val") ;;
             USER)         USERS+=("$val") ;;
             VULN)         VULNS+=("$val") ;;
+            SERVER_GUID)  SERVER_GUID="$val" ;;
+            UPTIME_DAYS)  UPTIME_DAYS="$val" ;;
+            OS_BUILD)     OS_BUILD="$val" ;;
+            NB_COMPUTER)  [[ -z "$COMPUTER" ]] && COMPUTER="$val" ;;
+            NB_DOMAIN)    [[ -z "$WORKGROUP" ]] && WORKGROUP="$val" ;;
+            DNS_COMPUTER) DNS_COMPUTER="$val"; [[ -z "$FQDN" ]] && FQDN="$val" ;;
+            DNS_DOMAIN)   DNS_DOMAIN="$val"; [[ -z "$DOMAIN" ]] && DOMAIN="$val" ;;
+            DNS_FOREST)   DNS_FOREST="$val"; [[ -z "$FOREST" ]] && FOREST="$val" ;;
+            SMB311)       SMB311="$val" ;;
+            SMBGHOST)     SMBGHOST_PRE="yes" ;;
         esac
     done < <(printf '%s\n' "$kv")
 
@@ -601,6 +750,29 @@ audit_host() {
         fi
     done
 
+    # SMBGhost precondition (SMB 3.1.1 + compression) — detection-only indicator,
+    # suppressed when the --vuln NSE already CONFIRMED the bug
+    if [[ "$SMBGHOST_PRE" == "yes" ]]; then
+        local ghost_confirmed=0 v
+        for v in "${VULNS[@]:-}"; do [[ "$v" == smbghost* ]] && ghost_confirmed=1; done
+        if [[ $ghost_confirmed -eq 0 ]]; then
+            problems+=("[HIGH] smb-smbghost-precondition: SMB 3.1.1 + compression negotiated — meets the SMBGhost (CVE-2020-0796) precondition; confirm/patch (re-run with --vuln)")
+            addck smb-smbghost-precondition HIGH fail
+        fi
+    fi
+
+    # stale uptime (unpatched since boot) — from the SMB2 negotiate ServerStartTime
+    if [[ "$UPTIME_DAYS" =~ ^[0-9]+$ && "$UPTIME_DAYS" -gt 365 ]]; then
+        problems+=("[MEDIUM] smb-stale-uptime: host up ~${UPTIME_DAYS} days without reboot — likely unpatched (missing monthly rollups)")
+        addck smb-stale-uptime MEDIUM fail
+    fi
+
+    # weak domain password policy (null-session SAMR getdompwinfo)
+    if [[ "$MIN_PW_LEN" =~ ^[0-9]+$ && "$MIN_PW_LEN" -lt 8 ]]; then
+        problems+=("[MEDIUM] smb-weak-pw-policy: domain minimum password length is ${MIN_PW_LEN} (read via null session; < 8)")
+        addck smb-weak-pw-policy MEDIUM fail
+    fi
+
     [[ ${#problems[@]} -gt 0 ]] && EXIT_CODE=1
 
     # =============================== output ===============================
@@ -632,6 +804,12 @@ audit_host() {
             "$([[ "$GUEST_SESSION" == yes ]] && echo true || echo false)"
         printf '"os":"%s","os_cpe":"%s","computer":"%s","domain":"%s","forest":"%s","fqdn":"%s","workgroup":"%s","system_time":"%s",' \
             "$(jesc "$OSV")" "$(jesc "$OS_CPE")" "$(jesc "$COMPUTER")" "$(jesc "$DOMAIN")" "$(jesc "$FOREST")" "$(jesc "$FQDN")" "$(jesc "$WORKGROUP")" "$(jesc "$SYSTIME")"
+        printf '"os_build":"%s","server_guid":"%s","uptime_days":%s,"dns_domain":"%s","dns_forest":"%s","dns_computer":"%s","mac":"%s","smb311":"%s","smbghost_precondition":%s,"min_pw_length":%s,' \
+            "$(jesc "$OS_BUILD")" "$(jesc "$SERVER_GUID")" \
+            "$([[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && echo "$UPTIME_DAYS" || echo null)" \
+            "$(jesc "$DNS_DOMAIN")" "$(jesc "$DNS_FOREST")" "$(jesc "$DNS_COMPUTER")" "$(jesc "$MAC_ADDR")" \
+            "$(jesc "$SMB311")" "$([[ "$SMBGHOST_PRE" == yes ]] && echo true || echo false)" \
+            "$([[ "$MIN_PW_LEN" =~ ^[0-9]+$ ]] && echo "$MIN_PW_LEN" || echo null)"
         printf '"shares":[%s],"users":[%s],"checks":[%s],"problems":[%s]}\n' "$sj" "$uj" "$cj" "$pj"
         return
     fi
@@ -647,8 +825,15 @@ audit_host() {
     [[ -n "$OS_CPE"    ]] && field "OS CPE" "$OS_CPE"
     [[ -n "$COMPUTER"  ]] && field "Computer" "$COMPUTER"
     [[ -n "$DOMAIN"    ]] && field "Domain" "$DOMAIN"
+    [[ -n "$DNS_FOREST" ]] && field "Forest" "$DNS_FOREST"
     [[ -n "$FQDN"      ]] && field "FQDN" "$FQDN"
     [[ -n "$WORKGROUP" ]] && field "Workgroup" "$WORKGROUP"
+    [[ -n "$OS_BUILD"  ]] && field "OS build (NTLM)" "$OS_BUILD"
+    [[ -n "$MAC_ADDR"  ]] && field "MAC" "$MAC_ADDR"
+    [[ -n "$SERVER_GUID" ]] && field "Server GUID" "$SERVER_GUID"
+    [[ "$UPTIME_DAYS" =~ ^[0-9]+$ ]] && field "Uptime" "${UPTIME_DAYS} days"
+    [[ -n "$SMB311"    ]] && field "SMB 3.1.1" "${SMB311}$([[ "$SMBGHOST_PRE" == yes ]] && echo "  (+compression: SMBGhost precondition)")"
+    [[ -n "$MIN_PW_LEN" ]] && field "Min pw length" "${MIN_PW_LEN}${PW_COMPLEX:+  ($PW_COMPLEX)}"
     [[ -n "$SYSTIME"   ]] && field "System time" "$SYSTIME"
     if [[ ${#SHARES[@]} -gt 0 ]]; then
         printf '    %s%s%s\n' "${C_DIM}" "Shares (name  anon/current):" "${C_RST}"
