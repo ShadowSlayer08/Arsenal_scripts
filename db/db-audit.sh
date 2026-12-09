@@ -10,7 +10,12 @@
 #     * dangerous defaults                 (Redis CONFIG enabled, SQL Browser, ...)
 #
 #   Supported engines: mysql | mariadb | mssql | postgres | mongodb | redis |
-#                      elasticsearch
+#                      elasticsearch | memcached | couchdb
+#
+#   Every service emits product + cpe + engine (feeds graph_build / cve-lookup /
+#   vulndb) and a composite A–F db_grade. Deepened read-only enum: Redis
+#   ACL/DBSIZE/replication, MongoDB pre-auth hello topology, Elasticsearch
+#   cluster/snapshot exposure, MySQL auth-plugin decode.
 #
 #   NOTHING here is destructive. No data is written, dropped or modified. The
 #   RCE/write-proof probes (e.g. a Redis canary SET/DEL) are gated behind the
@@ -73,7 +78,7 @@ USAGE:
     target forms:  host              host:port
                    scheme://host     scheme://host:port
     schemes:       mysql mariadb mssql postgres postgresql mongodb redis
-                   elasticsearch (alias es)
+                   elasticsearch (alias es) memcached couchdb
 
 OPTIONS:
     -T, --type TYPE          Force engine for targets without a scheme
@@ -98,7 +103,11 @@ CHECKS (safe, read-only unless noted):
     mongodb        listDatabases unauthenticated (the real no-auth test;
                    buildInfo is NOT, it answers pre-auth), version, TLS.
     elasticsearch  GET / and /_cat/indices without creds, index/doc exposure,
-                   cleartext-HTTP, version.
+                   /_cluster/health + /_snapshot repos, cleartext-HTTP, version.
+    memcached      no-auth version/stats (item/byte/conn counts) + UDP
+                   amplification exposure (memcrashed CVE-2018-1000115), TLS.
+    couchdb        no-auth /_all_dbs (Admin Party), /_config exposure (secrets +
+                   OS-daemon RCE surface), /_membership, cleartext-HTTP, version.
     postgres       SSLRequest TLS probe, StartupMessage trust-auth detection
                    (AuthenticationOk with no password), auth method.
     mysql/mariadb  handshake version, CLIENT_SSL (TLS) capability, old-password
@@ -141,6 +150,8 @@ norm_type() {
         mongodb|mongo)         echo mongodb ;;
         redis)                 echo redis ;;
         elasticsearch|elastic|es) echo elasticsearch ;;
+        memcached|memcache|memcachedb) echo memcached ;;
+        couchdb|couch)         echo couchdb ;;
         *)                     echo "" ;;
     esac
 }
@@ -154,6 +165,8 @@ default_port() {
         mongodb)       echo 27017 ;;
         redis)         echo 6379 ;;
         elasticsearch) echo 9200 ;;
+        memcached)     echo 11211 ;;
+        couchdb)       echo 5984 ;;
         *)             echo "" ;;
     esac
 }
@@ -167,6 +180,8 @@ type_from_port() {
         27017|27018|27019) echo mongodb ;;
         6379|6380) echo redis ;;
         9200|9201) echo elasticsearch ;;
+        11211)     echo memcached ;;
+        5984)      echo couchdb ;;
         *)         echo "" ;;
     esac
 }
@@ -182,8 +197,10 @@ nmap_scripts_for() {
         mssql)         base="ms-sql-info,ms-sql-ntlm-info" ;;
         mongodb)       base="mongodb-info,mongodb-databases" ;;
         redis)         base="redis-info" ;;
+        memcached)     base="memcached-info" ;;
         postgres)      base="" ;;
         elasticsearch) base="" ;;
+        couchdb)       base="" ;;
     esac
     if [[ $ALLOW_DESTRUCTIVE -eq 1 ]]; then
         case "$t" in
@@ -227,6 +244,8 @@ run_engine() {
     ALLOW_WRITE="$ALLOW_DESTRUCTIVE" NMAP_NOTE="$nnote" NMAP_FINDING="$nfind" \
     python3 - <<'PYBACKEND'
 import os, sys, json, socket, struct, ssl, time, re
+try: sys.stdout.reconfigure(newline="\n")
+except Exception: pass
 
 HOST = os.environ.get("HOST", "")
 PORT = int(os.environ.get("PORT", "0") or "0")
@@ -297,7 +316,8 @@ def eol_hint(service, version):
     major = int(m.group(1))
     minor = int(m.group(2) or 0)
     thr = {"mysql": (5, 7), "mariadb": (10, 3), "redis": (6, 0),
-           "postgres": (12, 0), "mongodb": (4, 4), "elasticsearch": (7, 0)}
+           "postgres": (12, 0), "mongodb": (4, 4), "elasticsearch": (7, 0),
+           "memcached": (1, 6), "couchdb": (3, 0)}
     if service in thr:
         tmaj, tmin = thr[service]
         if major < tmaj or (major == tmaj and minor < tmin):
@@ -386,6 +406,26 @@ def audit_redis():
         else:
             add("info", "redis: CONFIG appears renamed/disabled (good hardening) - "
                         "bind/requirepass not readable")
+        # read-only enumeration: key count, ACL users, replication topology
+        dbs = redis_cmd(f, s, "DBSIZE")
+        if dbs and dbs[0] == ":":
+            facts["keys"] = dbs[1]
+            if dbs[1] not in ("0", None):
+                add("high", "redis: %s keys readable with no auth (data exposure)" % dbs[1])
+        acl = redis_cmd(f, s, "ACL LIST")
+        if acl and acl[0] == "*" and isinstance(acl[1], list):
+            rules = [x[1] for x in acl[1] if x and len(x) > 1 and x[1]]
+            users = [re.sub(r"^user (\S+).*", r"\1", r) for r in rules]
+            facts["acl_users"] = ",".join(users)[:120]
+            if any("nopass" in (r or "") for r in rules):
+                add("high", "redis: an ACL user is passwordless (nopass) - users: %s" % facts["acl_users"])
+        rep = redis_cmd(f, s, "INFO replication")
+        if rep and rep[0] == "$" and rep[1]:
+            for ln in rep[1].splitlines():
+                if ln.startswith("role:"):
+                    facts["role"] = ln.split(":", 1)[1].strip()
+                elif ln.startswith("connected_slaves:"):
+                    facts["connected_slaves"] = ln.split(":", 1)[1].strip()
         if ALLOW_WRITE:
             canary = "__dbaudit_%d__" % int(time.time())
             w = redis_cmd(f, s, "SET %s 1" % canary)
@@ -459,6 +499,23 @@ def audit_es():
                 facts["index_count"] = len(idx)
                 facts["doc_count"] = docs
                 add("critical", "elasticsearch: %d indices / %d docs readable unauthenticated" % (len(idx), docs))
+            except Exception:
+                pass
+        ch, hb = http_get(scheme, "/_cluster/health")
+        if ch == 200:
+            try:
+                hh = json.loads(hb)
+                facts["es_status"] = hh.get("status")
+                facts["es_nodes"] = hh.get("number_of_nodes")
+            except Exception:
+                pass
+        cs, sb = http_get(scheme, "/_snapshot/_all")
+        if cs == 200 and sb and sb.strip() not in ("{}", ""):
+            try:
+                reps = json.loads(sb)
+                if reps:
+                    facts["snapshot_repos"] = ",".join(list(reps.keys()))[:120]
+                    add("high", "elasticsearch: %d snapshot repositor(ies) readable unauthenticated - data exfil / restore vector" % len(reps))
             except Exception:
                 pass
     elif code in (401, 403):
@@ -644,6 +701,27 @@ def audit_mongo():
                 facts["listdb_resp"] = (msg or str(r))[:100]
     except Exception as e:
         facts["listdb_error"] = str(e)[:80]
+    # pre-auth topology via hello/isMaster (answers even when auth is enabled)
+    try:
+        r = mongo_cmd(s, bson_doc([(0x10, "hello", struct.pack("<i", 1)),
+                                   (0x02, "$db", bson_str("admin"))]))
+        if not r or r.get("ok") != 1.0:
+            r = mongo_cmd(s, bson_doc([(0x10, "isMaster", struct.pack("<i", 1)),
+                                       (0x02, "$db", bson_str("admin"))]))
+        if r:
+            if r.get("setName"):
+                facts["replset"] = r.get("setName")
+                facts["mongo_primary"] = r.get("primary") or ""
+                hosts = r.get("hosts")
+                if isinstance(hosts, list):
+                    facts["replset_hosts"] = ",".join(str(h) for h in hosts)[:200]
+                add("info", "mongodb: replica set '%s' topology disclosed pre-auth (hosts/primary readable)" % r.get("setName"))
+            if r.get("msg") == "isdbgrid":
+                facts["mongo_role"] = "mongos (sharded-cluster router)"
+            if r.get("maxWireVersion") is not None:
+                facts["max_wire"] = r.get("maxWireVersion")
+    except Exception as e:
+        facts.setdefault("hello_error", str(e)[:60])
     try:
         s.close()
     except Exception:
@@ -709,6 +787,14 @@ def audit_mysql(service):
     low = payload.decode("latin1", "replace").lower()
     if "mysql_old_password" in low:
         add("medium", "%s: legacy pre-4.1 password hashing offered (mysql_old_password)" % service)
+    for plug in ("caching_sha2_password", "mysql_native_password", "sha256_password", "auth_socket"):
+        if plug in low:
+            facts["auth_plugin"] = plug
+            if plug == "mysql_native_password":
+                add("low", "%s: default auth plugin mysql_native_password (weaker hash; prefer caching_sha2_password)" % service)
+            break
+    if not (caps & 0x00008000):                 # CLIENT_SECURE_CONNECTION
+        add("medium", "%s: pre-4.1 secure-connection capability absent (very old/weak server)" % service)
     facts["server_version"] = state["version"]
     eol_hint(service, state["version"])
 
@@ -785,6 +871,108 @@ def audit_mssql():
     eol_hint("mssql", state["version"])
 
 
+# ----------------------------------------------------------------- Memcached
+def audit_memcached():
+    try:
+        s = connect()
+    except Exception as e:
+        facts["error"] = str(e)[:80]
+        return
+    try:
+        f = s.makefile("rb")
+        s.sendall(b"version\r\n")
+        v = f.readline().decode("latin1", "replace").strip()
+        if v.startswith("VERSION"):
+            facts["auth"] = "NONE"
+            state["version"] = v.split(" ", 1)[1].strip() if " " in v else ""
+            add("critical", "memcached: NO AUTHENTICATION - answers commands unauthenticated (cached data exposure)")
+            s.sendall(b"stats\r\n")
+            stats = {}
+            for _ in range(300):
+                ln = f.readline().decode("latin1", "replace").strip()
+                if not ln or ln.startswith("END"):
+                    break
+                m = re.match(r"STAT (\S+) (.*)", ln)
+                if m:
+                    stats[m.group(1)] = m.group(2).strip()
+            if stats:
+                facts["mc_items"] = stats.get("curr_items", "?")
+                facts["mc_bytes"] = stats.get("bytes", "?")
+                facts["mc_conns"] = stats.get("curr_connections", "?")
+                if not state["version"]:
+                    state["version"] = stats.get("version", "")
+        else:
+            facts["response"] = v[:80]
+        s.close()
+    except Exception as e:
+        facts.setdefault("error", str(e)[:80])
+    # UDP amplification / reflection (memcrashed, CVE-2018-1000115)
+    try:
+        u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); u.settimeout(min(TMO, 3))
+        u.sendto(struct.pack(">HHHH", 0, 0, 1, 0) + b"stats\r\n", (HOST, PORT))
+        d, _ = u.recvfrom(65535); u.close()
+        if d and len(d) > 8:
+            facts["udp"] = "enabled"
+            add("high", "memcached: UDP port answers - amplification/reflection DDoS vector (memcrashed, CVE-2018-1000115); disable UDP / restrict source IPs")
+    except Exception:
+        pass
+    best_effort_tls()
+    eol_hint("memcached", state["version"])
+
+
+# ------------------------------------------------------------------- CouchDB
+def audit_couchdb():
+    scheme = "http"
+    code, body = http_get("http", "/")
+    if code is None:
+        scheme = "https"; code, body = http_get("https", "/")
+        if code is not None:
+            state["tls"] = "available (https)"; state["reachable"] = True
+    else:
+        state["tls"] = "unavailable (plaintext http)"; state["reachable"] = True
+    if code is None:
+        facts["error"] = str(body)[:100]
+        return
+    facts["scheme"] = scheme
+    try:
+        j = json.loads(body)
+        state["version"] = j.get("version")
+        if j.get("couchdb") == "Welcome":
+            facts["couchdb"] = "Welcome"
+    except Exception:
+        pass
+    # Admin Party: no admin configured -> anyone can read/write everything
+    ca, ba = http_get(scheme, "/_all_dbs")
+    if ca == 200:
+        try:
+            dbs = json.loads(ba)
+            facts["db_count"] = len(dbs) if isinstance(dbs, list) else "?"
+            facts["auth"] = "NONE"
+            add("critical", "couchdb: _all_dbs readable unauthenticated (Admin Party / no admin) - %s databases exposed" % facts["db_count"])
+        except Exception:
+            pass
+    elif ca in (401, 403):
+        facts["auth"] = "required"
+        add("info", "couchdb: authentication required (HTTP %d)" % ca)
+    # _config exposure: admin password hashes, secrets, OS-daemon RCE surface
+    cc, _cb = http_get(scheme, "/_config")
+    if cc == 200:
+        facts["config"] = "readable"
+        add("critical", "couchdb: /_config readable unauthenticated - admin hashes/secrets + OS-daemon (query_server/os_daemons) RCE surface")
+    cn, bn = http_get(scheme, "/_membership")
+    if cn == 200:
+        try:
+            mem = json.loads(bn)
+            cl = mem.get("cluster_nodes") or mem.get("all_nodes")
+            if isinstance(cl, list):
+                facts["cluster_nodes"] = ",".join(str(x) for x in cl)[:160]
+        except Exception:
+            pass
+    if scheme == "http":
+        add("medium", "couchdb: served over cleartext HTTP (no TLS)")
+    eol_hint("couchdb", state["version"])
+
+
 # ------------------------------------------------------------------- dispatch
 try:
     if DB in ("mysql", "mariadb"):
@@ -799,6 +987,10 @@ try:
         audit_redis()
     elif DB == "elasticsearch":
         audit_es()
+    elif DB == "memcached":
+        audit_memcached()
+    elif DB == "couchdb":
+        audit_couchdb()
     else:
         print(json.dumps({"tool": "db-audit", "host": HOST, "port": PORT,
                           "problems": ["[CRITICAL] unknown engine %r" % DB]}))
@@ -816,15 +1008,38 @@ if not state["reachable"]:
     sevmax = "info"
 
 finding = SEV.index(sevmax) >= SEV.index("low")
+
+# product / cpe / engine -> graph_build + cve-lookup/vulndb anchor (default-on)
+PRODUCT_MAP = {"mysql": "mysql", "mariadb": "mariadb", "mssql": "microsoft sql server",
+               "postgres": "postgresql", "mongodb": "mongodb", "redis": "redis",
+               "elasticsearch": "elasticsearch", "memcached": "memcached", "couchdb": "couchdb"}
+CPE_VENDOR = {"mysql": ("oracle", "mysql"), "mariadb": ("mariadb", "mariadb"),
+              "mssql": ("microsoft", "sql_server"), "postgres": ("postgresql", "postgresql"),
+              "mongodb": ("mongodb", "mongodb"), "redis": ("redis", "redis"),
+              "elasticsearch": ("elastic", "elasticsearch"), "memcached": ("memcached", "memcached"),
+              "couchdb": ("apache", "couchdb")}
+product = PRODUCT_MAP.get(DB, DB)
+cpe = ""
+if DB in CPE_VENDOR:
+    ven, prod = CPE_VENDOR[DB]
+    mver = re.match(r"[0-9][0-9A-Za-z.\-]*", str(state["version"] or ""))
+    cpe = "cpe:2.3:a:%s:%s:%s:*:*:*:*:*:*:*" % (ven, prod, mver.group(0) if mver else "*")
+db_grade = {"none": "A", "info": "A", "low": "B", "medium": "C",
+            "high": "D", "critical": "F"}.get(sevmax, "C")
+
 out = {
     "tool": "db-audit",
     "host": HOST,
     "port": PORT,
     "service": DB,
+    "engine": DB,
+    "product": product,
+    "cpe": cpe,
     "reachable": state["reachable"],
     "version": state["version"],
     "tls": state["tls"],
     "severity_max": sevmax,
+    "db_grade": db_grade,
     "finding": finding,
     "facts": facts,
     "problems": problems,
@@ -840,10 +1055,19 @@ import os, json
 d = json.loads(os.environ["RJSON"])
 print("FINDING\t%s" % ("1" if d.get("finding") else "0"))
 print("VER\t%s" % (d.get("version") or "?"))
+print("GRADE\t%s" % (d.get("db_grade") or "?"))
 print("TLS\t%s" % (d.get("tls") or "?"))
 f = d.get("facts") or {}
-order = ["auth", "cluster_name", "index_count", "doc_count", "db_count",
-         "server_version", "capabilities", "encryption_token", "browser",
+if d.get("product"):
+    print("FACT\tproduct = %s" % d.get("product"))
+if d.get("cpe"):
+    print("FACT\tcpe = %s" % d.get("cpe"))
+order = ["auth", "keys", "acl_users", "role", "connected_slaves",
+         "cluster_name", "index_count", "doc_count", "es_status", "es_nodes", "snapshot_repos",
+         "db_count", "config", "cluster_nodes",
+         "replset", "mongo_primary", "replset_hosts", "mongo_role", "max_wire",
+         "mc_items", "mc_bytes", "mc_conns", "udp",
+         "server_version", "capabilities", "auth_plugin", "encryption_token", "browser",
          "config_requirepass", "config_protected-mode", "config_bind",
          "config_dir", "os", "startup_error", "nmap"]
 for k in order:
@@ -951,6 +1175,7 @@ for raw in "${TARGETS[@]}"; do
     while IFS=$'\t' read -r kind rest; do
         case "$kind" in
             VER)  field "Version" "$rest" ;;
+            GRADE) field "Grade" "$rest" ;;
             TLS)  field "TLS" "$rest" ;;
             FACT) field "·" "$rest" ;;
             PROB)
