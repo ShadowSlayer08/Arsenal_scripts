@@ -474,6 +474,6 @@ for t in "${TARGETS[@]}"; do
            WORDLIST="$WORDLIST" python3 -c "$ENGINE" 2>/dev/null)"
     [[ -z "$out" ]] && { err "scan failed for $t"; continue; }
     if [[ ${JSON} -eq 1 ]]; then printf '%s\n' "$out"; else printf '%s' "$out" | render; fi
-    printf '%s' "$out" | grep -q '"problems":\[\]' || EXIT_CODE=1
+    printf '%s' "$out" | grep -q '"problems": *\[\]' || EXIT_CODE=1
 done
 exit "${EXIT_CODE}"

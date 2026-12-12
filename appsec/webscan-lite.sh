@@ -391,7 +391,7 @@ scan_url() {
     [[ -z "$result" ]] && { section "$url"; err "analysis engine failed"; return; }
 
     # exit 1 if the object carries any problems
-    printf '%s' "$result" | grep -q '"problems":\[]' || EXIT_CODE=1
+    printf '%s' "$result" | grep -q '"problems": *\[\]' || EXIT_CODE=1
 
     if [[ ${JSON} -eq 1 ]]; then
         printf '%s\n' "$result"

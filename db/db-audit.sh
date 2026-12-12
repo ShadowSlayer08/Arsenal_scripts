@@ -337,6 +337,8 @@ def resp_read(f):
         n = int(body or b"-1")
         if n < 0:
             return ("$", None)
+        if n > 64 * 1024 * 1024:                 # cap a hostile bulk length (64 MiB)
+            raise ValueError("resp bulk too large")
         data = f.read(n)
         f.read(2)
         return ("$", data.decode("utf-8", "replace"))
@@ -344,6 +346,8 @@ def resp_read(f):
         n = int(body or b"-1")
         if n < 0:
             return ("*", None)
+        if n > 100000:                           # cap a hostile array count (else OOM/CPU DoS)
+            raise ValueError("resp array too large")
         return ("*", [resp_read(f) for _ in range(n)])
     return ("?", body.decode("utf-8", "replace"))
 
@@ -608,9 +612,12 @@ def bson_doc(pairs):
 def parse_bson(data, off=0):
     size = struct.unpack_from("<i", data, off)[0]
     end = off + size
+    if size < 5 or end > len(data):             # reject a hostile/oversized doc length
+        raise ValueError("bad bson doc size")
     off += 4
     d = {}
     while off < end - 1:
+        prev = off
         t = data[off]
         off += 1
         ns = data.index(b"\x00", off)
@@ -620,6 +627,8 @@ def parse_bson(data, off=0):
             val = struct.unpack_from("<d", data, off)[0]; off += 8
         elif t == 0x02:
             ln = struct.unpack_from("<i", data, off)[0]; off += 4
+            if ln < 1 or off + ln > end:        # reject negative/oversized string length
+                raise ValueError("bad bson str len")
             val = data[off:off + ln - 1].decode("utf-8", "replace"); off += ln
         elif t == 0x03:
             val, off = parse_bson(data, off)
@@ -627,7 +636,10 @@ def parse_bson(data, off=0):
             arr, off = parse_bson(data, off)
             val = [arr[k] for k in arr]
         elif t == 0x05:
-            ln = struct.unpack_from("<i", data, off)[0]; off += 4 + 1 + ln
+            ln = struct.unpack_from("<i", data, off)[0]
+            if ln < 0 or off + 5 + ln > end:    # reject negative/oversized binary length
+                raise ValueError("bad bson bin len")
+            off += 4 + 1 + ln
             val = "<binary>"
         elif t == 0x07:
             val = data[off:off + 12].hex(); off += 12
@@ -643,6 +655,8 @@ def parse_bson(data, off=0):
             val = struct.unpack_from("<q", data, off)[0]; off += 8
         else:
             raise ValueError("unhandled bson type 0x%02x" % t)
+        if off <= prev:                          # guarantee forward progress (hostile lengths can't loop)
+            raise ValueError("bson no progress")
         d[name] = val
     return d, off
 
@@ -941,14 +955,16 @@ def audit_couchdb():
             facts["couchdb"] = "Welcome"
     except Exception:
         pass
-    # Admin Party: no admin configured -> anyone can read/write everything
+    # anonymous database listing: a 200 proves anonymous READ is allowed
+    # (require_valid_user off, or no admin / Admin Party) -- it does NOT prove the
+    # absence of a server admin, so report what was observed, not "no admin".
     ca, ba = http_get(scheme, "/_all_dbs")
     if ca == 200:
         try:
             dbs = json.loads(ba)
             facts["db_count"] = len(dbs) if isinstance(dbs, list) else "?"
-            facts["auth"] = "NONE"
-            add("critical", "couchdb: _all_dbs readable unauthenticated (Admin Party / no admin) - %s databases exposed" % facts["db_count"])
+            facts["auth"] = "anonymous-read"
+            add("critical", "couchdb: /_all_dbs readable without authentication - %s database(s) listable by anonymous clients (require_valid_user off, or no admin / Admin Party)" % facts["db_count"])
         except Exception:
             pass
     elif ca in (401, 403):

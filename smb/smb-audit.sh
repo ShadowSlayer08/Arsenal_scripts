@@ -102,7 +102,8 @@ CHECKS & SEVERITY:
     smb-os-domain-disclosure    OS/domain/workgroup disclosed ........ INFO
     smb-vuln-ms17-010           EternalBlue (CVE-2017-0144) .......... CRITICAL
     smb-vuln-smbghost           SMBGhost (CVE-2020-0796) ............. CRITICAL
-    smb-smbghost-precondition   SMB 3.1.1 + compression (CVE-2020-0796) HIGH
+    smb-smbghost-precondition   SMB 3.1.1 + compression (CVE-2020-0796) .. HIGH on
+                                vulnerable build 1903/1909, else INFO/LOW
 
 EXIT STATUS:
     0  no weaknesses found
@@ -750,14 +751,24 @@ audit_host() {
         fi
     done
 
-    # SMBGhost precondition (SMB 3.1.1 + compression) — detection-only indicator,
-    # suppressed when the --vuln NSE already CONFIRMED the bug
+    # SMBGhost precondition (SMB 3.1.1 + compression). SMB3 compression is default-on
+    # from Win10 1903+, but ONLY builds 18362 (1903) / 18363 (1909) were ever vulnerable
+    # to CVE-2020-0796 (patched March 2020) — so gate HIGH on the OS build we already
+    # parsed from NTLMSSP; otherwise it is informational (compression != vulnerable).
+    # Suppressed entirely when --vuln NSE already CONFIRMED the bug.
     if [[ "$SMBGHOST_PRE" == "yes" ]]; then
         local ghost_confirmed=0 v
         for v in "${VULNS[@]:-}"; do [[ "$v" == smbghost* ]] && ghost_confirmed=1; done
         if [[ $ghost_confirmed -eq 0 ]]; then
-            problems+=("[HIGH] smb-smbghost-precondition: SMB 3.1.1 + compression negotiated — meets the SMBGhost (CVE-2020-0796) precondition; confirm/patch (re-run with --vuln)")
-            addck smb-smbghost-precondition HIGH fail
+            if [[ "$OS_BUILD" == "10.0.18362" || "$OS_BUILD" == "10.0.18363" ]]; then
+                problems+=("[HIGH] smb-smbghost-precondition: SMB 3.1.1 + compression on build ${OS_BUILD} (1903/1909) — a SMBGhost (CVE-2020-0796) vulnerable build; confirm/patch (re-run with --vuln)")
+                addck smb-smbghost-precondition HIGH fail
+            elif [[ -n "$OS_BUILD" ]]; then
+                addck smb-smbghost-precondition INFO info   # known build outside 18362/18363 — compression default-on, patched hosts immune
+            else
+                problems+=("[LOW] smb-smbghost-precondition: SMB 3.1.1 + compression negotiated (OS build unknown) — SMBGhost (CVE-2020-0796) precondition; confirm with --vuln")
+                addck smb-smbghost-precondition LOW fail
+            fi
         fi
     fi
 

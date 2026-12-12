@@ -475,10 +475,12 @@ audit_target() {
     # system-group disclosure (readable once SNMP is open)
     [[ -n "$syscontact" ]] && PROBLEMS+=("sysContact discloses contact info (possible PII): ${syscontact}")
     [[ -n "$sysloc" ]] && PROBLEMS+=("sysLocation discloses site/infrastructure detail: ${sysloc}")
-    # sysUpTime staleness (timeticks = 1/100 s)
+    # sysUpTime: advisory only. It is the time since the SNMP AGENT re-initialized
+    # (resets on an snmpd restart, not an OS reboot) and is a 32-bit TimeTicks counter
+    # that wraps at ~497 days, so a single poll cannot prove reboot or patch state.
     if [[ "$uptime" =~ ^[0-9]+$ ]]; then
         local _days=$(( uptime / 100 / 86400 ))
-        [[ $_days -gt 365 ]] && PROBLEMS+=("sysUpTime ~${_days} days without reboot — likely missing kernel/firmware patches")
+        [[ $_days -gt 180 ]] && PROBLEMS+=("sysUpTime ~${_days} days (SNMP agent re-init time; 32-bit counter wraps ~497d) — verify reboot/patch cadence; corroborate OS/kernel via cve-lookup")
     fi
 
     # opt-in writable test
