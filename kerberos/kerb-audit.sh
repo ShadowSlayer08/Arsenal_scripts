@@ -110,7 +110,7 @@ fi
 # =============================================================================
 read -r -d '' KRB_PY <<'PYEOF' || true
 import sys, socket, struct, json, random, datetime
-try: sys.stdout.reconfigure(newline="\n")
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
 except Exception: pass
 
 def enc_len(n):

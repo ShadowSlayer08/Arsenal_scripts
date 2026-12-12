@@ -285,6 +285,8 @@ PYEOF
 # ---- text renderer: JSON on stdin -> tagged lines bash turns into colour -----
 read -r -d '' RENDER <<'PYEOF'
 import sys, json
+try: sys.stdout.reconfigure(errors="backslashreplace")   # tolerate un-encodable page bytes (cp1252/C locale)
+except Exception: pass
 o = json.load(sys.stdin)
 def line(*a): print("\t".join(str(x).replace("\t", " ").replace("\n", " ") for x in a))
 line("FIELD", "Status", o.get("status") or "?")

@@ -244,7 +244,7 @@ run_engine() {
     ALLOW_WRITE="$ALLOW_DESTRUCTIVE" NMAP_NOTE="$nnote" NMAP_FINDING="$nfind" \
     python3 - <<'PYBACKEND'
 import os, sys, json, socket, struct, ssl, time, re
-try: sys.stdout.reconfigure(newline="\n")
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
 except Exception: pass
 
 HOST = os.environ.get("HOST", "")
@@ -1051,7 +1051,9 @@ PYBACKEND
 # render one engine JSON blob as human text; also prints a FINDING\t<0|1> line
 render_text() {
     RJSON="$1" python3 - <<'PYR'
-import os, json
+import os, json, sys
+try: sys.stdout.reconfigure(errors="backslashreplace")   # tolerate un-encodable fact bytes (cp1252/C locale)
+except Exception: pass
 d = json.loads(os.environ["RJSON"])
 print("FINDING\t%s" % ("1" if d.get("finding") else "0"))
 print("VER\t%s" % (d.get("version") or "?"))

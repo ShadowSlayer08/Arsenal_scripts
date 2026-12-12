@@ -110,7 +110,7 @@ else err "need nmap or python3"; exit 2; fi
 # ---- embedded python3 FTP engine (banner, FEAT, AUTH TLS, anon login) -------
 read -r -d '' FTP_PY <<'PYEOF' || true
 import sys, socket, ssl, re
-try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")   # LF-only TSV + tolerate un-encodable server bytes (cp1252/C locale)
 except Exception: pass
 host=sys.argv[1]; port=int(sys.argv[2]); timeout=float(sys.argv[3])
 implicit = (port==990)
@@ -141,7 +141,11 @@ def code(resp):
         if len(l)>=3 and l[:3].isdigit(): return l[:3]
     return ""
 
-def send(s,cmd): s.sendall((cmd+"\r\n").encode("latin1","replace"))
+def send(s,cmd):
+    # swallow socket errors (recv() already does) so a dropped/hostile connection
+    # mid-sequence degrades to empty replies instead of crashing the engine
+    try: s.sendall((cmd+"\r\n").encode("latin1","replace"))
+    except Exception: pass
 
 try:
     raw=socket.create_connection((host,port),timeout=timeout)

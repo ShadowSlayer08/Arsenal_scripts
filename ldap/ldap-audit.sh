@@ -94,7 +94,7 @@ have python3 || { err "python3 is required (universal LDAP backend)"; exit 2; }
 # =============================================================================
 read -r -d '' LDAP_PY <<'PYEOF' || true
 import sys, socket, ssl, json, random, struct
-try: sys.stdout.reconfigure(newline="\n")
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
 except Exception: pass
 
 def enc_len(n):

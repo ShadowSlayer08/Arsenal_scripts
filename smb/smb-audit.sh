@@ -286,7 +286,7 @@ PY
 # =============================================================================
 read -r -d '' NEG_PY <<'PY' || true
 import sys, socket, os, struct
-try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")   # LF-only TSV + tolerate un-encodable server bytes (cp1252/C locale)
 except Exception: pass
 
 host = sys.argv[1]; port = int(sys.argv[2]); tmo = float(sys.argv[3])

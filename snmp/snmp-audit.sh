@@ -138,7 +138,7 @@ else err "need nmap or python3"; exit 2; fi
 # ---- embedded python3 SNMP engine (BER GetRequest; v1/v2c + v3 discovery) ---
 read -r -d '' SNMP_PY <<'PYEOF' || true
 import sys, socket, struct, random
-try: sys.stdout.reconfigure(newline="\n")   # keep TSV LF-only (Windows text mode would emit CRLF)
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")   # LF-only TSV + tolerate un-encodable server bytes (cp1252/C locale)
 except Exception: pass
 host=sys.argv[1]; port=int(sys.argv[2]); timeout=float(sys.argv[3])
 communities=[c for c in sys.argv[4].split(",") if c]
