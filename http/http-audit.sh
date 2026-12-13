@@ -31,6 +31,16 @@
 #     ./http-audit.sh --methods https://example.com  # + OPTIONS/TRACE/WebDAV method probe
 #     ./http-audit.sh --no-cors example.com          # skip the Origin-reflection checks
 #
+#   Gated, read-only / detection-only opt-ins (default OFF):
+#     ./http-audit.sh --cookie "session=…" https://example.com/app   # authed same-origin re-probe
+#     ./http-audit.sh --header "Authorization: Bearer …" https://x    # authed via header (repeatable)
+#     ./http-audit.sh --cve example.com              # emit an `arsenal vulndb` handoff per versioned component
+#     ./http-audit.sh --cors-deep example.com        # crafted-Origin CORS origin-validation-bypass probes
+#   --cookie/--header force a SINGLE target, attach the session SAME-ORIGIN ONLY
+#   (withheld on redirects to cross-origin/cleartext hops and on logout/delete URLs),
+#   send only GET/HEAD/OPTIONS, and never print the session value. --cve never runs
+#   the resolver or touches the network — it only prints the command for you to run.
+#
 #   WAF detection, CSP-weakness analysis, component fingerprint, header grading,
 #   protocol/Alt-Svc and a security.txt check run automatically. The CORS checks
 #   (reflection + null-origin + scheme-downgrade + preflight) run by default
@@ -46,6 +56,21 @@ DO_METHODS=0         # --methods: OPTIONS listing + TRACE (XST) + WebDAV probe
 UA="arsenal-http-audit/1.0"
 URLS=()
 EXIT_CODE=0
+
+# --- Phase 3 gated, default-OFF modes (read-only / detection-only) -----------
+AUTH=0               # flipped to 1 ONLY if --cookie/--header is supplied (authed re-probe)
+COOKIE=""            # operator session cookie (same-origin only); never printed
+HEADERS=()           # operator auth headers, repeatable; never printed
+DO_CVE=0             # --cve/--vulndb: emit an `arsenal vulndb` handoff (NO exec, NO egress)
+CORS_DEEP=0          # --cors-deep: crafted-Origin origin-validation-bypass probes
+AUTH_CFG=""          # 0600 curl -K config holding the session (removed on exit)
+SA=()                # per-request curl session args; sess_args() sets/resets this
+SESSION_SRC=""       # mechanism label (cookie / header / cookie+header); never a value
+ORIGIN_SCHEME=""     # target origin, set per-URL in audit_url; used by same_origin()
+ORIGIN_HOST=""
+# URLs that look state-changing: the session is withheld AND the hop is not followed
+# while authenticated, so a GET can never log the operator out or mutate server state.
+DANGER_RE='log[_-]?out|sign[_-]?out|logoff|end[_-]?session|/exit|delete|destroy|remove|disable|deactivate|revoke|reset|purge|unsubscribe|shutdown|drop|truncate|action=(delete|logout|remove|disable|destroy)'
 
 # sensitive paths probed with a ranged GET (only headers/first bytes fetched)
 PROBE_PATHS=("/.git/HEAD" "/.env" "/.svn/entries" "/.DS_Store" "/server-status"
@@ -80,6 +105,15 @@ while [[ $# -gt 0 ]]; do
         --cors)        DO_CORS=1; shift ;;
         --no-cors)     DO_CORS=0; shift ;;
         --methods)     DO_METHODS=1; shift ;;
+        --cookie)
+            [[ -z "${2:-}" ]] && { err "missing value for --cookie"; exit 2; }
+            COOKIE="$2"; shift 2 ;;
+        --header)
+            [[ -z "${2:-}" ]] && { err "missing value for --header"; exit 2; }
+            HEADERS+=("$2"); shift 2 ;;
+        --cve)         DO_CVE=1; shift ;;
+        --vulndb)      DO_CVE=1; shift ;;   # alias: identical read-only handoff (resolution is handed off, never auto-run)
+        --cors-deep)   CORS_DEEP=1; DO_CORS=1; shift ;;
         --json)        JSON=1; shift ;;
         -h|--help)     usage; exit 0 ;;
         -*)            err "unknown option: $1"; usage; exit 2 ;;
@@ -89,12 +123,79 @@ done
 [[ ${#URLS[@]} -eq 0 ]] && { err "no URLs given"; usage; exit 2; }
 have curl || { err "curl is required"; exit 2; }
 
+# true iff $1 contains any CR/LF/TAB or C0 control (curl -K directive injection / log poisoning)
+_has_ctl() { [[ "$1" != "$(printf '%s' "$1" | tr -d '\000-\037\177')" ]]; }
+
+# --- Phase 3: engage the authenticated re-probe ONLY when a session is supplied ---
+if [[ -n "$COOKIE" || ${#HEADERS[@]} -gt 0 ]]; then
+    AUTH=1
+    # a live session must never cross origins/hosts -> single target (a URL list is Mimir's lane)
+    [[ ${#URLS[@]} -gt 1 ]] && { err "--cookie/--header attach a session SAME-ORIGIN only — give a single target URL, not a list (-f)"; exit 2; }
+    # curl config files are line-oriented: a CR/LF in a value would inject new directives (output/upload-file/url)
+    _has_ctl "$COOKIE" && { err "--cookie value contains a control character (refused: curl -K injection risk)"; exit 2; }
+    for _h in "${HEADERS[@]:-}"; do
+        [[ -z "$_h" ]] && continue
+        _has_ctl "$_h" && { err "--header value contains a control character (refused: curl -K injection risk)"; exit 2; }
+    done
+    # mechanism label only — the VALUE is never recorded here or anywhere on stdout/JSON
+    [[ -n "$COOKIE" ]] && SESSION_SRC="cookie"
+    [[ ${#HEADERS[@]} -gt 0 ]] && SESSION_SRC="${SESSION_SRC:+${SESSION_SRC}+}header"
+    # write the session into a 0600 curl -K config so it NEVER reaches any child argv (ps/proc-safe)
+    umask 077
+    AUTH_CFG="$(mktemp 2>/dev/null)" || { err "mktemp failed"; exit 2; }
+    chmod 600 "$AUTH_CFG" 2>/dev/null || true
+    trap 'rm -f "$AUTH_CFG"' EXIT INT TERM HUP
+    _cfg_add() { local v="${1//\\/\\\\}"; v="${v//\"/\\\"}"; printf 'header = "%s"\n' "$v" >> "$AUTH_CFG"; }
+    [[ -n "$COOKIE" ]] && _cfg_add "Cookie: $COOKIE"
+    for _h in "${HEADERS[@]:-}"; do [[ -n "$_h" ]] && _cfg_add "$_h"; done
+fi
+
 # normalize: bare host -> https://host
 normalize() { local u="$1"; [[ "$u" == http://* || "$u" == https://* ]] && echo "$u" || echo "https://$u"; }
 
 # fetch response headers (follow redirects); prints headers of EVERY hop + FINAL
 fetch_headers() {
     curl -sS -L --max-time "$TIMEOUT" -A "$UA" -D - -o /dev/null "$1" 2>/dev/null
+}
+
+# --- Phase 3 authed helpers --------------------------------------------------
+# The operator session is attached to a request ONLY when that request is
+# same-origin AND not state-changing, and SA is reset on EVERY call so a prior
+# hop's -K authfile can never leak to a cross-origin / cleartext / logout URL.
+same_origin() {                    # $1 = url; scheme AND host[:port] must equal the target origin
+    local u="$1" s h
+    s="${u%%://*}"; h="${u#*://}"; h="${h%%/*}"
+    [[ "$s" == "$ORIGIN_SCHEME" && "$h" == "$ORIGIN_HOST" ]]
+}
+is_danger() { printf '%s' "$1" | grep -qiE "$DANGER_RE"; }   # $1 = url; true iff it looks state-changing
+# sets global SA[]; ALWAYS resets to empty first so a prior hop's -K can never leak
+# to a cross-origin / cleartext / logout URL. Session only when same-origin & not dangerous.
+sess_args() { SA=(); [[ ${AUTH} -eq 1 ]] || return 0; is_danger "$1" && return 0; same_origin "$1" && SA=(-K "$AUTH_CFG"); }
+resolve_url() {                    # $1 = current url, $2 = Location value -> absolute url (best-effort)
+    local loc="$2"
+    case "$loc" in
+        http://*|https://*) printf '%s' "$loc" ;;
+        //*)                printf '%s:%s' "$ORIGIN_SCHEME" "$loc" ;;
+        /*)                 printf '%s://%s%s' "$ORIGIN_SCHEME" "$ORIGIN_HOST" "$loc" ;;
+        *)                  printf '%s://%s/%s' "$ORIGIN_SCHEME" "$ORIGIN_HOST" "${loc#./}" ;;
+    esac
+}
+# authed main fetch: follow redirects MANUALLY (<=5 hops), re-deciding the session
+# per hop, so curl -L can never re-send the Cookie/headers across an origin boundary.
+fetch_headers_auth() {
+    local url="$1" hop=0 out="" block loc
+    while [[ $hop -lt 5 ]]; do
+        sess_args "$url"
+        block="$(curl -sS --max-redirs 0 --max-time "$TIMEOUT" -A "$UA" ${SA[@]+"${SA[@]}"} -D - -o /dev/null "$url" 2>/dev/null)"
+        [[ -z "$block" ]] && break
+        out+="$block"$'\n'
+        loc="$(printf '%s' "$block" | hget 'Location')"
+        [[ -z "$loc" ]] && break
+        url="$(resolve_url "$url" "$loc")"
+        is_danger "$url" && break    # do not follow a state-changing redirect while authenticated
+        hop=$((hop+1))
+    done
+    printf '%s' "$out"
 }
 
 # header value (last occurrence wins), case-insensitive name; strips CR
@@ -113,9 +214,10 @@ audit_url() {
     local raw="$1" url; url="$(normalize "$raw")"
     local host scheme
     scheme="${url%%://*}"; host="${url#*://}"; host="${host%%/*}"
+    ORIGIN_SCHEME="$scheme"; ORIGIN_HOST="$host"    # the only origin the session may be attached to
 
     local hdrs
-    hdrs="$(fetch_headers "$url")"
+    if [[ ${AUTH} -eq 1 ]]; then hdrs="$(fetch_headers_auth "$url")"; else hdrs="$(fetch_headers "$url")"; fi
     if [[ -z "$hdrs" ]]; then
         if [[ ${JSON} -eq 1 ]]; then
             printf '{"tool":"http-audit","host":"%s","url":"%s","reachable":false,"problems":["no HTTP response"]}\n' "$(jesc "$host")" "$(jesc "$url")"
@@ -142,6 +244,21 @@ audit_url() {
     [[ -n "$aspnet" ]] && add_component "ASP.NET" "$aspnet" "header"
     if [[ ${#COMPONENTS[@]} -gt 0 && -n "${COMPONENTS[0]:-}" ]]; then
         top_product="${COMPONENTS[0]%%|*}"; local _r0="${COMPONENTS[0]#*|}"; top_version="${_r0%%|*}"
+    fi
+
+    # --- Phase 3 --cve/--vulndb: emit a resolver HANDOFF, never auto-run it. Arsenal
+    #     scanners emit anchors; resolution (and any NVD egress) stays with the user /
+    #     Mimir via the standalone `arsenal vulndb`/`arsenal cve` tools. These are
+    #     UNVERIFIED banner leads, so they never enter problems[]/grade/EXIT_CODE.
+    local cve_handoff=()
+    if [[ ${DO_CVE} -eq 1 && ${#COMPONENTS[@]} -gt 0 ]]; then
+        local _c _n _rv _vv
+        for _c in "${COMPONENTS[@]:-}"; do
+            [[ -z "$_c" ]] && continue
+            _n="${_c%%|*}"; _rv="${_c#*|}"; _vv="${_rv%%|*}"
+            [[ -z "$_vv" ]] && continue                      # only versioned components are resolvable
+            cve_handoff+=("arsenal vulndb \"${_n}\" \"${_vv}\"")
+        done
     fi
 
     # --- security headers -----------------------------------------------------
@@ -238,13 +355,15 @@ audit_url() {
         # Baseline: if a known-bogus path returns 200/206 the site soft-404s,
         # so probe results would be meaningless — skip and note it.
         local baseline
-        baseline="$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -A "$UA" \
+        sess_args "${base}/arsenal_nonexistent_baseline_9f3a2b"
+        baseline="$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -A "$UA" ${SA[@]+"${SA[@]}"} \
                     "${base}/arsenal_nonexistent_baseline_9f3a2b" 2>/dev/null)"
         if [[ "$baseline" == "200" || "$baseline" == "206" ]]; then
             problems+=("exposure probing skipped: site returns 200 for missing paths (soft 404)")
         else
             for p in "${PROBE_PATHS[@]}"; do
-                code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -A "$UA" -r 0-0 "${base}${p}" 2>/dev/null)"
+                sess_args "${base}${p}"
+                code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" -A "$UA" ${SA[@]+"${SA[@]}"} -r 0-0 "${base}${p}" 2>/dev/null)"
                 [[ "$code" == "200" || "$code" == "206" ]] && exposed+=("${p} (${code})")
             done
             [[ ${#exposed[@]} -gt 0 ]] && problems+=("exposed paths: ${exposed[*]}")
@@ -304,14 +423,36 @@ audit_url() {
         if printf '%s' "$acaop" | grep -qiE 'evil\.arsenal-audit\.example' && printf '%s' "$acam" | grep -qiE 'DELETE|\*'; then
             problems+=("CORS preflight permits cross-origin methods (${acam}) from an arbitrary Origin")
         fi
+        # deep origin-validation-bypass probes (opt-in). Skip entirely if the server
+        # already reflects ANY arbitrary Origin (handled above) — crafted hits would be
+        # the SAME underlying issue and just inflate the finding count / grade.
+        if [[ ${CORS_DEEP} -eq 1 && "$cors_reflect" != "true" ]]; then
+            local _ho="${host%%:*}" corg dac
+            for corg in \
+                "https://${_ho}.arsenal-audit-evil.example" \
+                "https://arsenal-audit-evil-${_ho}" \
+                "https://${_ho}:1337" \
+                "https://x-${_ho}"; do
+                dac="$(curl -sS -I --max-time "$TIMEOUT" -A "$UA" -H "Origin: ${corg}" "$url" 2>/dev/null | hget 'Access-Control-Allow-Origin')"
+                if printf '%s' "$dac" | grep -qiF "$corg"; then
+                    if [[ "$cors_creds" == "true" ]]; then
+                        problems+=("CORS: reflects crafted Origin '${corg}' (origin-validation bypass) AND allows credentials (cross-origin data theft)")
+                    else
+                        problems+=("CORS: reflects crafted Origin '${corg}' (origin-validation bypass)")
+                    fi
+                fi
+            done
+        fi
     fi
     # protocol: negotiated HTTP version + Alt-Svc advertisement (one extra GET)
     local http_version alt_svc
-    http_version="$(curl -sS -o /dev/null -w '%{http_version}' --max-time "$TIMEOUT" -A "$UA" "$url" 2>/dev/null)"
+    sess_args "$url"
+    http_version="$(curl -sS -o /dev/null -w '%{http_version}' --max-time "$TIMEOUT" -A "$UA" ${SA[@]+"${SA[@]}"} "$url" 2>/dev/null)"
     alt_svc="$(printf '%s' "$hdrs" | hget 'Alt-Svc')"
     # HTTP methods (opt-in): OPTIONS listing + TRACE (Cross-Site Tracing) + WebDAV
     if [[ ${DO_METHODS} -eq 1 ]]; then
-        methods_allowed="$(curl -sS -I -X OPTIONS --max-time "$TIMEOUT" -A "$UA" "$url" 2>/dev/null | hget 'Allow')"
+        sess_args "$url"
+        methods_allowed="$(curl -sS -I -X OPTIONS --max-time "$TIMEOUT" -A "$UA" ${SA[@]+"${SA[@]}"} "$url" 2>/dev/null | hget 'Allow')"
         echo "$methods_allowed" | grep -qiE 'PUT|DELETE' && problems+=("HTTP methods allowed: ${methods_allowed} (PUT/DELETE write methods)")
         echo "$methods_allowed" | grep -qiE 'PROPFIND|PROPPATCH|MKCOL|COPY|MOVE|LOCK|UNLOCK' && problems+=("WebDAV methods advertised: ${methods_allowed}")
         curl -sS -X TRACE --max-time "$TIMEOUT" -A "$UA" "$url" 2>/dev/null | grep -qiE 'TRACE / HTTP|Method: *TRACE' && problems+=("HTTP TRACE enabled (Cross-Site Tracing / XST)")
@@ -354,6 +495,14 @@ audit_url() {
         printf '"waf":"%s","cors_reflects_origin":%s,"cors_allows_credentials":%s,"security_txt":"%s",' \
             "$(jesc "$waf")" "$cors_reflect" "$cors_creds" "$sectxt"
         [[ ${DO_METHODS} -eq 1 ]] && printf '"methods_allowed":"%s",' "$(jesc "$methods_allowed")"
+        [[ ${AUTH} -eq 1 ]] && printf '"authenticated":true,"session_source":"%s",' "$(jesc "$SESSION_SRC")"
+        [[ ${CORS_DEEP} -eq 1 ]] && printf '"cors_deep":true,'
+        if [[ ${DO_CVE} -eq 1 ]]; then
+            local hj="" hfirst=1 hh
+            for hh in "${cve_handoff[@]:-}"; do [[ -z "$hh" ]] && continue
+                [[ $hfirst -eq 0 ]] && hj+=","; hj+="\"$(jesc "$hh")\""; hfirst=0; done
+            printf '"cve_handoff":[%s],' "$hj"
+        fi
         printf '"hsts":"%s","hsts_preload":"%s","csp":%s,"problems":[%s]}\n' \
             "$(jesc "${H[hsts]}")" "$hsts_preload" "$([[ -n "${H[csp]}" ]] && echo true || echo false)" "$pj"
         return
@@ -384,10 +533,16 @@ audit_url() {
     field "security.txt"          "$sectxt"
     [[ "$cors_reflect" == "true" ]] && field "CORS" "reflects Origin (credentials=$cors_creds)"
     [[ -n "$methods_allowed" ]] && field "Methods" "$methods_allowed"
+    [[ ${AUTH} -eq 1 ]] && field "Authenticated" "session attached same-origin only (${SESSION_SRC})"
+    [[ ${CORS_DEEP} -eq 1 ]] && field "CORS deep probes" "crafted-Origin bypass set"
+    if [[ ${DO_CVE} -eq 1 && ${#cve_handoff[@]} -gt 0 ]]; then
+        local hh; for hh in "${cve_handoff[@]}"; do field "CVE handoff" "$hh"; done
+    fi
     if [[ ${#problems[@]} -eq 0 ]]; then ok "no issues detected"
     else local p; for p in "${problems[@]}"; do warn "$p"; done; fi
 }
 
 [[ ${JSON} -eq 0 ]] && info "http-audit — ${#URLS[@]} URL(s), timeout ${TIMEOUT}s"
+[[ ${JSON} -eq 0 && ${AUTH} -eq 1 ]] && warn "authenticated re-probe (${SESSION_SRC}): session attached SAME-ORIGIN only, withheld on redirects/cross-origin/cleartext/logout/delete — read-only"
 for u in "${URLS[@]}"; do audit_url "$u"; done
 exit "${EXIT_CODE}"

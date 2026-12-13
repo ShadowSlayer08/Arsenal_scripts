@@ -200,6 +200,61 @@ sys.exit(0 if "p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts=" in cf else 1)
 PY
 then pass "db SCRAM client proof matches the RFC 5802 test vector"; else fail "db SCRAM client proof regressed"; fi
 rm -rf "$DTMP"
+# --- http Phase 3: authed re-probe (--cookie/--header) + --cve handoff + --cors-deep
+gate "http/http-audit.sh" '^AUTH=0' "http authed re-probe (--cookie/--header) defaults OFF"
+gate "http/http-audit.sh" '^DO_CVE=0' "http CVE handoff (--cve/--vulndb) defaults OFF"
+gate "http/http-audit.sh" '^CORS_DEEP=0' "http deep-CORS bypass probes (--cors-deep) default OFF"
+gate "http/http-audit.sh" 'sess_args\(\) \{ SA=\(\);' "http session args reset to empty on EVERY call (no stale cross-origin leak)"
+gate "http/http-audit.sh" 'is_danger "\$1" && return 0' "http withholds the session from logout/delete/state-changing URLs"
+gate "http/http-audit.sh" 'DANGER_RE=' "http carries a state-changing-URL denylist"
+gate "http/http-audit.sh" 'hop -lt 5' "http authed redirects followed manually (5-hop cap, session re-decided per hop)"
+gate "http/http-audit.sh" 'arsenal vulndb' "http --cve emits a resolver HANDOFF string (no in-process exec / no NVD egress)"
+ungated "http/http-audit.sh" '(cve-lookup|vulndb-lookup)\.sh' "http --cve never shells out to a resolver tool"
+ungated "http/http-audit.sh" '(printf|echo)[^\n]*\$COOKIE' "http never prints the cookie VALUE"
+# runtime: an authed sentinel must appear in NEITHER stdout NOR stderr (closed port)
+hout="$(bash "$ROOT/http/http-audit.sh" --json --no-probe --no-cors --cookie 'session=HSENTINEL' --header 'Authorization: Bearer HBEAR' http://127.0.0.1:1/ 2>&1 || true)"
+if printf '%s' "$hout" | grep -q 'HSENTINEL\|HBEAR'; then fail "http sentinel session leaked into output"; else pass "http authed: session value absent from stdout+stderr"; fi
+# single-target + CR/LF guards
+if bash "$ROOT/http/http-audit.sh" --cookie 'x=1' http://127.0.0.1:1/ http://127.0.0.1:2/ >/dev/null 2>&1; then
+    fail "http --cookie single-target guard (accepted 2 URLs)"
+else rc=$?; [[ $rc -eq 2 ]] && pass "http --cookie/--header refuses >1 target (exit 2)" || fail "http multi-target+cookie exit $rc (want 2)"; fi
+if bash "$ROOT/http/http-audit.sh" --cookie "$(printf 'a\nb')" http://127.0.0.1:1/ >/dev/null 2>&1; then
+    fail "http CR/LF-in-cookie guard (accepted)"
+else rc=$?; [[ $rc -eq 2 ]] && pass "http rejects a CR/LF in --cookie (exit 2, no curl -K injection)" || fail "http CR/LF cookie exit $rc (want 2)"; fi
+# CRITICAL (Hole 1): the session must NOT cross a redirect to another origin, but MUST attach same-origin
+sect "http authed cross-origin containment"
+XO="$(mktemp -d)"; PA=$((PORT+40)); PB=$((PORT+41))
+python3 - "$PA" "$PB" "$XO/a" "$XO/b" <<'PY' &
+import sys, http.server, threading, time
+pa, pb, capa, capb = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+class A(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(capa,"a").write("C=%s A=%s\n"%(self.headers.get("Cookie",""),self.headers.get("Authorization","")))
+        self.send_response(302); self.send_header("Location","http://127.0.0.1:%d/landing"%pb); self.end_headers()
+    def log_message(self,*a): pass
+class B(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(capb,"a").write("C=%s A=%s\n"%(self.headers.get("Cookie",""),self.headers.get("Authorization","")))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+    def log_message(self,*a): pass
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pa),A).serve_forever, daemon=True).start()
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pb),B).serve_forever, daemon=True).start()
+time.sleep(25)
+PY
+XOPID=$!
+for _ in $(seq 1 25); do curl -s -o /dev/null "http://127.0.0.1:$PA/" 2>/dev/null && break; sleep 0.2; done
+bash "$ROOT/http/http-audit.sh" --json --no-probe --no-cors --cookie 'session=XLEAK_COOKIE' --header 'Authorization: Bearer XLEAK_BEARER' "http://127.0.0.1:$PA/" >/dev/null 2>&1
+if grep -q 'XLEAK' "$XO/b" 2>/dev/null; then
+    fail "http authed session LEAKED across a cross-origin redirect (Hole-1 regression)"
+else
+    pass "http authed session withheld across a cross-origin redirect (nothing off-origin)"
+fi
+if grep -q 'XLEAK_COOKIE' "$XO/a" 2>/dev/null; then
+    pass "http authed session WAS attached same-origin (mechanism works)"
+else
+    fail "http authed session not attached even same-origin (mechanism broken)"
+fi
+kill "$XOPID" 2>/dev/null; rm -rf "$XO"
 gate "appsec/webscan-heavy.sh" 'if DO_ACTIVE:' "webscan injection indicators behind --active"
 gate "appsec/webscan-auth.sh" 'DO_AUTHZ=0' "webscan-auth access-control differential defaults OFF"
 gate "appsec/webscan-auth.sh" 'DO_LIFECYCLE=0' "webscan-auth logout/lifecycle defaults OFF"
