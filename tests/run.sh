@@ -256,6 +256,55 @@ else
 fi
 kill "$XOPID" 2>/dev/null; rm -rf "$XO"
 gate "appsec/webscan-heavy.sh" 'if DO_ACTIVE:' "webscan injection indicators behind --active"
+# --- webscan-heavy Phase 3: --enum-plugins / --vuln-probes / --idor-probe
+gate "appsec/webscan-heavy.sh" 'DO_ENUM_PLUGINS=0' "webscan-heavy CMS plugin/theme enum defaults OFF (--enum-plugins)"
+gate "appsec/webscan-heavy.sh" 'DO_VULN_PROBES=0' "webscan-heavy named-CVE vuln-probes default OFF (--vuln-probes)"
+gate "appsec/webscan-heavy.sh" 'DO_IDOR=0' "webscan-heavy active IDOR id-mutation defaults OFF (--idor-probe)"
+gate "appsec/webscan-heavy.sh" 'if DO_ENUM_PLUGINS:' "webscan-heavy plugin enum requests gated behind --enum-plugins"
+gate "appsec/webscan-heavy.sh" 'if DO_VULN_PROBES:' "webscan-heavy CVE signature probes gated behind --vuln-probes"
+gate "appsec/webscan-heavy.sh" 'if DO_IDOR:' "webscan-heavy active IDOR mutation gated behind --idor-probe"
+gate "appsec/webscan-heavy.sh" 'if meth not in \("GET","HEAD"\)' "webscan-heavy vuln-probes are GET/HEAD only (no payload methods)"
+gate "appsec/webscan-heavy.sh" 'same_origin\(cur\): h.update\(EXTRA_HEADERS\)' "webscan-heavy session attached SAME-ORIGIN only (no cross-origin redirect leak)"
+gate "appsec/webscan-heavy.sh" 'single-target — give one URL' "webscan-heavy gated modes reject >1 target (not a multi-host sweep)"
+gate "appsec/webscan-heavy.sh" 'IDOR_SKIP_RE' "webscan-heavy IDOR skips verb-ish (like/vote/add/...) GET endpoints"
+gate "appsec/webscan-heavy.sh" 'not HAS_SESSION' "webscan-heavy IDOR needs a session to tell access-control from public enumeration"
+# single-target guard (exit 2 when a gated mode gets >1 target)
+if bash "$ROOT/appsec/webscan-heavy.sh" --vuln-probes http://127.0.0.1:1/ http://127.0.0.1:2/ >/dev/null 2>&1; then
+    fail "webscan-heavy gated single-target guard (accepted 2 URLs)"
+else rc=$?; [[ $rc -eq 2 ]] && pass "webscan-heavy --vuln-probes refuses >1 target (exit 2)" || fail "webscan-heavy multi-target exit $rc (want 2)"; fi
+# CRITICAL: the authed session must NOT survive a cross-origin redirect (fetch() leak regression)
+sect "webscan-heavy authed cross-origin containment"
+WXO="$(mktemp -d)"; WPA=$((PORT+50)); WPB=$((PORT+51))
+python3 - "$WPA" "$WPB" "$WXO/a" "$WXO/b" <<'PY' &
+import sys, http.server, threading, time
+pa, pb, capa, capb = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+class A(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(capa,"a").write("C=%s A=%s\n"%(self.headers.get("Cookie",""),self.headers.get("Authorization","")))
+        if self.path.startswith("/jump"):
+            self.send_response(302); self.send_header("Location","http://127.0.0.1:%d/landing"%pb); self.end_headers(); return
+        self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers()
+        self.wfile.write(b'<html><body><a href="/jump">go</a></body></html>')
+    def log_message(self,*a): pass
+class B(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(capb,"a").write("C=%s A=%s\n"%(self.headers.get("Cookie",""),self.headers.get("Authorization","")))
+        self.send_response(200); self.end_headers(); self.wfile.write(b"landed")
+    def log_message(self,*a): pass
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pa),A).serve_forever, daemon=True).start()
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pb),B).serve_forever, daemon=True).start()
+time.sleep(25)
+PY
+WXOPID=$!
+for _ in $(seq 1 25); do curl -s -o /dev/null "http://127.0.0.1:$WPA/" 2>/dev/null && break; sleep 0.2; done
+bash "$ROOT/appsec/webscan-heavy.sh" --json --no-brute --cookie 'session=WHLEAK' --header 'Authorization: Bearer WHBEAR' "http://127.0.0.1:$WPA/" >/dev/null 2>&1
+if grep -q 'WHLEAK\|WHBEAR' "$WXO/b" 2>/dev/null; then
+    fail "webscan-heavy authed session LEAKED across a cross-origin redirect"
+else
+    pass "webscan-heavy authed session withheld across a cross-origin redirect (nothing off-origin)"
+fi
+grep -q 'WHLEAK' "$WXO/a" 2>/dev/null && pass "webscan-heavy authed session WAS attached same-origin (mechanism works)" || fail "webscan-heavy session not attached even same-origin"
+kill "$WXOPID" 2>/dev/null; rm -rf "$WXO"
 gate "appsec/webscan-auth.sh" 'DO_AUTHZ=0' "webscan-auth access-control differential defaults OFF"
 gate "appsec/webscan-auth.sh" 'DO_LIFECYCLE=0' "webscan-auth logout/lifecycle defaults OFF"
 gate "appsec/webscan-auth.sh" 'DO_ACTIVE=0' "webscan-auth injection handoff defaults OFF"

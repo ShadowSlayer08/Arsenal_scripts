@@ -24,7 +24,8 @@ _RULES = [
      r"smbv1|signing not required|null session|open relay|takeover|dangling cname|"
      r"as-rep|kerberoast|xss indicator|sql-error indicator|ssti indicator|open-redirect|"
      r"weak public key|weak ec key|hostname mismatch|exposed sensitive|\.git|\.env|"
-     r"axfr|zone transfer|p=none|sqli|cleartext http|graphql introspection|api spec exposed", "high", 7.5, "high"),
+     r"axfr|zone transfer|p=none|sqli|cleartext http|graphql introspection|api spec exposed|"
+     r"idor indicator|broken access control|cwe-639", "high", 7.5, "high"),
     (r"\[medium\]|weak|deprecated|self-signed|no forward secrecy|no pfs|sweet32|rc4|"
      r"missing (hsts|content-security|x-frame|strict-transport)|cors reflects|"
      r"version disclosure|insecure renegotiation|compression|crime|v3 not detected|"
