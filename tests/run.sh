@@ -122,6 +122,17 @@ gate "appsec/webscan-auth.sh" 'DO_ACTIVE=0' "webscan-auth injection handoff defa
 gate "appsec/webscan-auth.sh" 'same_origin\(url\): h.update\(sess\)' "webscan-auth session is same-origin-only"
 gate "appsec/webscan-auth.sh" 'hops<5' "webscan-auth follows redirects manually (no cross-origin leak on follow)"
 gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
+gate "smb/smb-audit.sh" '^RPC_SURFACE=0' "smb RPC named-pipe surface map defaults OFF (--rpc-surface)"
+gate "smb/smb-audit.sh" '^CREDS=""' "smb authenticated enumeration defaults OFF (no --creds)"
+gate "smb/smb-audit.sh" '\[\[ -n "\$CREDS" \]\]' "smb authed-enum body guarded by a non-empty --creds"
+gate "smb/smb-audit.sh" '\[\[ \$RPC_SURFACE -eq 1' "smb RPC-surface body guarded by --rpc-surface"
+ungated "smb/smb-audit.sh" 'EfsRpcOpenFileRaw|EfsRpcEncryptFileSrv|NetrServerReqChallenge|NetrServerAuthenticate2|NetrServerPasswordSet2|DRSGetNCChanges|RpcRemoteFindFirstPrinterChangeNotification|NetrDfs' "smb --rpc-surface binds/opens only — no coercion/exploit opnum token in source"
+ungated "smb/smb-audit.sh" 'rpcdump\.py[^\n]*%|rpcmap\.py[^\n]*%' "smb never passes the credential to an Impacket CLI (argv leak)"
+if bash "$ROOT/smb/smb-audit.sh" --rpc-surface 192.0.2.1 192.0.2.2 >/dev/null 2>&1; then
+    fail "smb --rpc-surface single-target guard (accepted 2 hosts)"
+else
+    rc=$?; [[ $rc -eq 2 ]] && pass "smb --rpc-surface refuses >1 target (exit 2)" || fail "smb --rpc-surface multi-target exit $rc (want 2)"
+fi
 gate "kerberos/kerb-audit.sh" 'DO_ETYPE_PROBE=0' "kerberos etype oracle defaults OFF (--etype-probe)"
 gate "kerberos/kerb-audit.sh" '\[\[ \$\{DO_ETYPE_PROBE\} -eq 1 \]\]' "kerberos etype-probe runs only behind --etype-probe"
 gate "kerberos/kerb-audit.sh" 'etype_verdict' "kerberos etype-probe reads reply tag only (etype_verdict, no enc-part decode / no roast)"
