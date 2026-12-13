@@ -125,6 +125,11 @@ gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
 gate "kerberos/kerb-audit.sh" 'DO_ETYPE_PROBE=0' "kerberos etype oracle defaults OFF (--etype-probe)"
 gate "kerberos/kerb-audit.sh" '\[\[ \$\{DO_ETYPE_PROBE\} -eq 1 \]\]' "kerberos etype-probe runs only behind --etype-probe"
 gate "kerberos/kerb-audit.sh" 'etype_verdict' "kerberos etype-probe reads reply tag only (etype_verdict, no enc-part decode / no roast)"
+gate "ftp/ftp-audit.sh" 'DO_AUTH=0' "ftp authenticated login defaults OFF (--creds)"
+gate "ftp/ftp-audit.sh" 'ALLOW_CLEARTEXT_AUTH=0' "ftp creds never sent over cleartext by default"
+gate "ftp/ftp-audit.sh" 'if auth_user:' "ftp authed enumeration gated on supplied creds"
+gate "ftp/ftp-audit.sh" 'blocked non-read-only' "ftp authed mode enforces a read-only command allow-list"
+ungated "ftp/ftp-audit.sh" '"(STOR|STOU|APPE|DELE|MKD|RMD|RNFR|RNTO)"' "ftp authed mode never emits a write/delete/rename verb"
 
 # ---- summary ---------------------------------------------------------------
 printf '\n%s%d passed%s, %s%d failed%s\n' "$G" "$PASS" "$Z" "$([[ $FAIL -gt 0 ]] && echo "$R")" "$FAIL" "$Z"
