@@ -130,6 +130,25 @@ gate "ftp/ftp-audit.sh" 'ALLOW_CLEARTEXT_AUTH=0' "ftp creds never sent over clea
 gate "ftp/ftp-audit.sh" 'if auth_user:' "ftp authed enumeration gated on supplied creds"
 gate "ftp/ftp-audit.sh" 'blocked non-read-only' "ftp authed mode enforces a read-only command allow-list"
 ungated "ftp/ftp-audit.sh" '"(STOR|STOU|APPE|DELE|MKD|RMD|RNFR|RNTO)"' "ftp authed mode never emits a write/delete/rename verb"
+gate "snmp/snmp-audit.sh" 'ENUMERATE=0' "snmp deep MIB walk defaults OFF (--enumerate)"
+gate "snmp/snmp-audit.sh" 'ENUM_USERS=0' "snmp v3 USM user enum defaults OFF (--enum-users)"
+gate "snmp/snmp-audit.sh" 'V3_CREDS=0' "snmp authenticated v3 walk defaults OFF (--v3-creds)"
+gate "snmp/snmp-audit.sh" '\[\[ \$\{ENUMERATE\} -eq 1' "snmp MIB-walk body gated by --enumerate"
+gate "snmp/snmp-audit.sh" '\[\[ \$\{ENUM_USERS\} -eq 1' "snmp USM user-enum body gated by --enum-users"
+gate "snmp/snmp-audit.sh" '\[\[ \$\{V3_CREDS\} -eq 1' "snmp authenticated walk body gated by --v3-creds"
+gate "snmp/snmp-audit.sh" '\[\[ \$\{ENUMERATE\} -eq 1 \]\].*(snmp-processes|snmp-win32-software)' "snmp NSE inventory scripts gated by --enumerate"
+gate "snmp/snmp-audit.sh" 'SNMP_AUTH_PASS' "snmp v3 auth passphrase sourced from env/file, never a CLI value"
+gate "snmp/snmp-audit.sh" 'SNMPCONFPATH' "snmp v3 native walk feeds passphrase via 0600 SNMPCONFPATH conf"
+ungated "snmp/snmp-audit.sh" '0[xX][aA]3' "snmp engines build no SET PDU (read-only GET/GETNEXT/GETBULK only)"
+ungated "snmp/snmp-audit.sh" ' -A | -X ' "snmp v3 passphrase never on net-snmp argv (-A/-X)"
+ungated "snmp/snmp-audit.sh" 'snmp(bulk)?walk[^\n]*-[AX]' "snmp walker invocation carries no -A/-X in any form"
+ungated "snmp/snmp-audit.sh" 'snmpusm|snmptrap' "snmp gated modes never create/clone a USM user or send a trap"
+# functional: gated modes refuse >1 target (no credential/intrusive-walk spray across a host list)
+if bash "$ROOT/snmp/snmp-audit.sh" --enumerate 192.0.2.1 192.0.2.2 >/dev/null 2>&1; then
+    fail "snmp --enumerate single-target guard (accepted 2 hosts)"
+else
+    rc=$?; [[ $rc -eq 2 ]] && pass "snmp --enumerate refuses >1 target (exit 2)" || fail "snmp --enumerate multi-target exit $rc (want 2)"
+fi
 
 # ---- summary ---------------------------------------------------------------
 printf '\n%s%d passed%s, %s%d failed%s\n' "$G" "$PASS" "$Z" "$([[ $FAIL -gt 0 ]] && echo "$R")" "$FAIL" "$Z"
