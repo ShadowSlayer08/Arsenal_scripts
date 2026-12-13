@@ -149,6 +149,57 @@ else
 fi
 ungated "db/db-audit.sh" 'mysql\|mariadb\) base="mysql-info,mysql-empty-password' "db blank-password login NOT in default set"
 gate "db/db-audit.sh" 'ALLOW_DESTRUCTIVE -eq 1' "db writes behind --unsafe"
+# Phase 3: breadth engines + authenticated read-only layer (both default OFF)
+gate "db/db-audit.sh" '^BREADTH=0' "db breadth engines default OFF (--breadth)"
+gate "db/db-audit.sh" 'BREADTH[^\n]*-ne 1|-ne 1[^\n]*BREADTH' "db refuses a breadth engine unless --breadth (real guard, before I/O)"
+gate "db/db-audit.sh" '^CREDS_USER=""' "db authenticated login default OFF (no --user)"
+gate "db/db-audit.sh" 'CREDS_PASS="\$CREDS_PASS"' "db credentials reach the engine via env, never argv"
+gate "db/db-audit.sh" 'CREDS_USER and CREDS_PASS' "db authed read-only queries guarded behind supplied creds"
+gate "db/db-audit.sh" 'creds_source' "db --json emits a creds_source label only (never the password)"
+gate "db/db-audit.sh" 'single-target only with' "db refuses >1 target under --user/--breadth"
+ungated "db/db-audit.sh" 'script-args[^\n]*CREDS_PASS' "db never passes the password to nmap --script-args"
+ungated "db/db-audit.sh" '(sqlplus|psql|mysql|sqlcmd|redis-cli|cqlsh|mongosh)[^\n]*CREDS_PASS' "db never puts the password on a native client's argv"
+ungated "db/db-audit.sh" 'export[[:space:]]+CREDS_PASS' "db never exports the password broadly into the environment"
+ungated "db/db-audit.sh" '(echo|printf)[^\n]*CREDS_PASS' "db never echoes/prints the password"
+# runtime: a sentinel password must appear in NEITHER stdout NOR stderr (closed port)
+SENT="S3NT1NEL_db_$$"
+dbout="$(DBAUDIT_PASS="$SENT" bash "$ROOT/db/db-audit.sh" --json --no-nmap -t 2 --user probe redis://127.0.0.1:1 2>&1 || true)"
+if printf '%s' "$dbout" | grep -q "$SENT"; then fail "db sentinel password leaked into output"; else pass "db --user: sentinel password absent from stdout+stderr"; fi
+# breadth engine refused without --breadth (fails closed). Capture first: the gated run
+# exits 1, and a `… | grep` pipeline would inherit that exit under pipefail.
+ogate="$(bash "$ROOT/db/db-audit.sh" --json --no-nmap -t 2 --type oracle 127.0.0.1:1521 2>/dev/null || true)"
+if printf '%s' "$ogate" | grep -q 'gated breadth engine'; then
+    pass "db refuses the oracle breadth engine without --breadth"
+else fail "db breadth gate (oracle ran without --breadth)"; fi
+# --breadth single-target guard
+if bash "$ROOT/db/db-audit.sh" --breadth --type etcd 127.0.0.1 127.0.0.2 >/dev/null 2>&1; then
+    fail "db --breadth single-target guard (accepted 2 hosts)"
+else rc=$?; [[ $rc -eq 2 ]] && pass "db --breadth refuses >1 target (exit 2)" || fail "db --breadth multi-target exit $rc (want 2)"; fi
+# --creds USER:PASS on argv is rejected (retrains the muscle-memory leak)
+if bash "$ROOT/db/db-audit.sh" --creds admin:secret 127.0.0.1 >/dev/null 2>&1; then
+    fail "db --creds argv trap (accepted the leak)"
+else rc=$?; [[ $rc -eq 2 ]] && pass "db rejects --creds USER:PASS on argv (exit 2)" || fail "db --creds trap exit $rc (want 2)"; fi
+# CRLF-authored user:pass creds-file resolves (CR stripped, split on first colon)
+DCF="$(mktemp -d)"; printf 'probe:p@ss:word\r\n' > "$DCF/cf"; chmod 600 "$DCF/cf" 2>/dev/null || true
+bash "$ROOT/db/db-audit.sh" --json --no-nmap -t 2 --creds-file "$DCF/cf" redis://127.0.0.1:1 >/dev/null 2>&1
+rc=$?; [[ $rc -ne 2 ]] && pass "db accepts a CRLF user:pass --creds-file (creds resolved)" || fail "db --creds-file CRLF parse failed (exit 2)"; rm -rf "$DCF"
+# offline: pin the SCRAM client proof to the RFC 5802 (SHA-1) test vector
+DTMP="$(mktemp -d)"
+awk "/python3 - <<'PYBACKEND'/{f=1;next} f&&/^PYBACKEND\$/{f=0} f" "$ROOT/db/db-audit.sh" > "$DTMP/engine.py"
+if python3 -I - "$DTMP/engine.py" <<'PY'
+import os, sys
+os.environ["DBTYPE"] = ""                       # engine dispatch no-ops then SystemExit
+g = {}; src = open(sys.argv[1]).read()
+try: exec(src, g)
+except SystemExit: pass
+except Exception: pass
+cf = g["scram_client_final"]("SHA-1", "pencil", "fyko+d2lbbFgONRv9qkxdawL",
+                             "n=user,r=fyko+d2lbbFgONRv9qkxdawL",
+                             "r=fyko+d2lbbFgONRv9qkxdawL3rfcNHYJY1ZVvWVs7j,s=QSXCR+Q6sek8bf92,i=4096")
+sys.exit(0 if "p=v0X8v3Bz2T0CJGbJQyF0X+HI4Ts=" in cf else 1)
+PY
+then pass "db SCRAM client proof matches the RFC 5802 test vector"; else fail "db SCRAM client proof regressed"; fi
+rm -rf "$DTMP"
 gate "appsec/webscan-heavy.sh" 'if DO_ACTIVE:' "webscan injection indicators behind --active"
 gate "appsec/webscan-auth.sh" 'DO_AUTHZ=0' "webscan-auth access-control differential defaults OFF"
 gate "appsec/webscan-auth.sh" 'DO_LIFECYCLE=0' "webscan-auth logout/lifecycle defaults OFF"

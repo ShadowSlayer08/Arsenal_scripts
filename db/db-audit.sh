@@ -50,6 +50,12 @@ TIMEOUT=6
 JSON=0
 NO_NMAP=0
 ALLOW_DESTRUCTIVE=0
+BREADTH=0           # opt-in only (--breadth): the 6 gated breadth engines
+CREDS_USER=""       # opt-in only (--user): authenticated read-only posture layer
+CREDS_FILE=""       # 0600 file: password (or user:pass) — never on argv
+CREDS_PASS_ENV=""   # env var name holding the password (indirect expansion)
+CREDS_PASS=""       # resolved secret (never reaches a child argv or output)
+CREDS_SRC=""        # redacted label only (e.g. "env:DBAUDIT_PASS admin%***")
 TARGETS=()
 EXIT_CODE=0
 
@@ -79,6 +85,7 @@ USAGE:
                    scheme://host     scheme://host:port
     schemes:       mysql mariadb mssql postgres postgresql mongodb redis
                    elasticsearch (alias es) memcached couchdb
+                   [--breadth] oracle cassandra etcd clickhouse influxdb neo4j
 
 OPTIONS:
     -T, --type TYPE          Force engine for targets without a scheme
@@ -88,6 +95,14 @@ OPTIONS:
         --allow-destructive  Opt in to destructive-ish probes: Redis canary
                              SET/DEL write-proof + nmap *-brute scripts.
                              (alias: --unsafe)
+        --breadth            Enable the 6 gated breadth engines (oracle, cassandra,
+                             etcd, clickhouse, influxdb, neo4j) — read-only
+                             version/topology + no-auth detection. Single-target.
+    -u, --user USER          Authenticated READ-ONLY posture as USER (single-target).
+                             Password NEVER on argv — resolved from --creds-file,
+                             --creds-env NAME, or \$DBAUDIT_PASS.
+        --creds-file FILE    0600 file with the password (or user:pass on line 1).
+        --creds-env NAME     Env var holding the password (default \$DBAUDIT_PASS).
         --json               Emit JSON (one object per target) instead of text
     -h, --help               Show this help
 
@@ -129,6 +144,11 @@ while [[ $# -gt 0 ]]; do
         -t|--timeout)         TIMEOUT="${2:?}"; shift 2 ;;
         --no-nmap)            NO_NMAP=1; shift ;;
         --allow-destructive|--unsafe) ALLOW_DESTRUCTIVE=1; shift ;;
+        --breadth)            BREADTH=1; shift ;;
+        -u|--user)            CREDS_USER="${2:?}"; shift 2 ;;
+        --creds-file)         CREDS_FILE="${2:?}"; shift 2 ;;
+        --creds-env)          CREDS_PASS_ENV="${2:?}"; shift 2 ;;
+        --creds|-c)           err "the password must not go on argv — use --creds-file, --creds-env NAME, or \$DBAUDIT_PASS (not --creds USER:PASS)"; exit 2 ;;
         --json)               JSON=1; shift ;;
         -h|--help)            usage; exit 0 ;;
         --)                   shift; while [[ $# -gt 0 ]]; do TARGETS+=("$1"); shift; done ;;
@@ -139,6 +159,42 @@ done
 
 [[ ${#TARGETS[@]} -eq 0 ]] && { err "no targets given"; usage; exit 2; }
 have python3 || { err "python3 is required (universal engine)"; exit 2; }
+
+# --- credentialed read-only layer: resolve the password WITHOUT any argv -----
+AUTHED_REQUESTED=0
+[[ -n "$CREDS_USER" || -n "$CREDS_FILE" || -n "$CREDS_PASS_ENV" ]] && AUTHED_REQUESTED=1
+# Credential replay / lockout guard: --user/--creds*/--breadth are SINGLE-TARGET. Reusing one
+# credential across a host list (or fanning breadth probes over many hosts) is Mimir's lane.
+if { [[ ${BREADTH} -eq 1 ]] || [[ ${AUTHED_REQUESTED} -eq 1 ]]; } && [[ ${#TARGETS[@]} -gt 1 ]]; then
+    err "single-target only with --user/--creds-file/--creds-env/--breadth (host lists are Mimir's job)"; exit 2
+fi
+if [[ ${AUTHED_REQUESTED} -eq 1 ]]; then
+    if [[ -n "$CREDS_FILE" ]]; then
+        [[ -r "$CREDS_FILE" ]] || { err "--creds-file not readable: $CREDS_FILE"; exit 2; }
+        if have stat; then
+            _perm="$(stat -c '%a' "$CREDS_FILE" 2>/dev/null || stat -f '%Lp' "$CREDS_FILE" 2>/dev/null || echo '')"
+            [[ -n "$_perm" && "$_perm" != "600" && "$_perm" != "400" ]] && warn "--creds-file $CREDS_FILE is mode ${_perm} (prefer 0600)"
+        fi
+        IFS= read -r _l1 < "$CREDS_FILE" || true
+        _l1="${_l1%$'\r'}"                       # strip a trailing CR (CRLF-authored file)
+        if [[ "$_l1" == *:* ]]; then             # user:pass — split on the FIRST colon only
+            [[ -z "$CREDS_USER" ]] && CREDS_USER="${_l1%%:*}"
+            CREDS_PASS="${_l1#*:}"
+        else
+            CREDS_PASS="$_l1"
+        fi
+        CREDS_SRC="authfile"
+    else
+        _envname="${CREDS_PASS_ENV:-DBAUDIT_PASS}"
+        CREDS_PASS="${!_envname-}"
+        CREDS_PASS="${CREDS_PASS%$'\r'}"
+        unset "$_envname" 2>/dev/null || true    # so unrelated children (e.g. nmap) don't inherit it
+        CREDS_SRC="env:${_envname}"
+    fi
+    [[ -n "$CREDS_USER" ]] || { err "--creds-file/--creds-env given without a username (--user USER, or user:pass in the file)"; exit 2; }
+    [[ -n "$CREDS_PASS" ]] || { err "no password resolved for --user ${CREDS_USER} (set \$DBAUDIT_PASS, --creds-env NAME, or --creds-file)"; exit 2; }
+    CREDS_SRC="${CREDS_SRC} ${CREDS_USER}%***"    # label only — never the password
+fi
 
 # normalise an engine name to the canonical token the engine understands
 norm_type() {
@@ -152,6 +208,12 @@ norm_type() {
         elasticsearch|elastic|es) echo elasticsearch ;;
         memcached|memcache|memcachedb) echo memcached ;;
         couchdb|couch)         echo couchdb ;;
+        oracle|ora|oracledb)   echo oracle ;;
+        cassandra|cql|scylla)  echo cassandra ;;
+        etcd)                  echo etcd ;;
+        clickhouse|ch)         echo clickhouse ;;
+        influxdb|influx)       echo influxdb ;;
+        neo4j|bolt)            echo neo4j ;;
         *)                     echo "" ;;
     esac
 }
@@ -167,6 +229,12 @@ default_port() {
         elasticsearch) echo 9200 ;;
         memcached)     echo 11211 ;;
         couchdb)       echo 5984 ;;
+        oracle)        echo 1521 ;;
+        cassandra)     echo 9042 ;;
+        etcd)          echo 2379 ;;
+        clickhouse)    echo 8123 ;;
+        influxdb)      echo 8086 ;;
+        neo4j)         echo 7474 ;;
         *)             echo "" ;;
     esac
 }
@@ -182,6 +250,12 @@ type_from_port() {
         9200|9201) echo elasticsearch ;;
         11211)     echo memcached ;;
         5984)      echo couchdb ;;
+        1521|1522) echo oracle ;;
+        9042)      echo cassandra ;;
+        2379|2380) echo etcd ;;
+        8123)      echo clickhouse ;;
+        8086)      echo influxdb ;;
+        7474|7473|7687) echo neo4j ;;
         *)         echo "" ;;
     esac
 }
@@ -201,6 +275,9 @@ nmap_scripts_for() {
         postgres)      base="" ;;
         elasticsearch) base="" ;;
         couchdb)       base="" ;;
+        oracle)        base="oracle-tns-version" ;;
+        cassandra)     base="cassandra-info" ;;
+        etcd|clickhouse|influxdb|neo4j) base="" ;;  # no safe default NSE — python engine only
     esac
     if [[ $ALLOW_DESTRUCTIVE -eq 1 ]]; then
         case "$t" in
@@ -209,6 +286,7 @@ nmap_scripts_for() {
             mongodb)       base="${base},mongodb-brute" ;;
             redis)         base="${base},redis-brute" ;;
             postgres)      base="pgsql-brute" ;;
+            oracle)        base="${base},oracle-sid-brute" ;;  # needs --breadth AND --allow-destructive
         esac
     fi
     echo "${base#,}"
@@ -242,6 +320,7 @@ run_engine() {
     local host="$1" port="$2" dbtype="$3" nnote="$4" nfind="$5"
     HOST="$host" PORT="$port" DBTYPE="$dbtype" TMO="$TIMEOUT" \
     ALLOW_WRITE="$ALLOW_DESTRUCTIVE" NMAP_NOTE="$nnote" NMAP_FINDING="$nfind" \
+    BREADTH="$BREADTH" CREDS_USER="$CREDS_USER" CREDS_PASS="$CREDS_PASS" CREDS_SRC="$CREDS_SRC" \
     python3 - <<'PYBACKEND'
 import os, sys, json, socket, struct, ssl, time, re
 try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
@@ -254,6 +333,13 @@ TMO  = float(os.environ.get("TMO", "6") or "6")
 ALLOW_WRITE  = os.environ.get("ALLOW_WRITE", "0") == "1"
 NMAP_NOTE    = os.environ.get("NMAP_NOTE", "").strip().strip(";")
 NMAP_FINDING = os.environ.get("NMAP_FINDING", "").strip()
+BREADTH      = os.environ.get("BREADTH", "0") == "1"
+CREDS_USER   = os.environ.get("CREDS_USER", "")
+CREDS_PASS   = os.environ.get("CREDS_PASS", "")       # never assigned into facts/problems/out
+CREDS_SRC    = os.environ.get("CREDS_SRC", "")        # redacted label only
+AUTHED       = bool(CREDS_USER and CREDS_PASS)
+BREADTH_ENGINES = {"oracle", "cassandra", "etcd", "clickhouse", "influxdb", "neo4j"}
+import hashlib, hmac, base64 as _b64
 
 SEV = ["none", "info", "low", "medium", "high", "critical"]
 state = {"version": None, "tls": "unknown", "reachable": False}
@@ -357,6 +443,60 @@ def redis_cmd(f, s, cmd):
     return resp_read(f)
 
 
+def redis_enum(f, s):
+    # read-only enumeration shared by the no-auth and authenticated paths:
+    # INFO server / CONFIG GET / DBSIZE / ACL LIST / INFO replication. No writes.
+    inf = redis_cmd(f, s, "INFO server")
+    if inf and inf[0] == "$" and inf[1]:
+        for ln in inf[1].splitlines():
+            if ln.startswith("redis_version:"):
+                state["version"] = ln.split(":", 1)[1].strip()
+            elif ln.startswith("os:"):
+                facts["os"] = ln.split(":", 1)[1].strip()
+            elif ln.startswith("config_file:"):
+                facts["config_file"] = ln.split(":", 1)[1].strip()
+            elif ln.startswith("executable:"):
+                facts["executable"] = ln.split(":", 1)[1].strip()
+    config_readable = False
+    for key in ("requirepass", "protected-mode", "bind", "dir"):
+        cg = redis_cmd(f, s, "CONFIG GET %s" % key)
+        if cg and cg[0] == "*" and isinstance(cg[1], list) and len(cg[1]) >= 2:
+            config_readable = True
+            facts["config_" + key] = cg[1][1][1] if cg[1][1] else ""
+    if config_readable:
+        if facts.get("config_requirepass", "") == "":
+            add("critical", "redis: requirepass is empty")
+        if facts.get("config_protected-mode", "") == "no":
+            add("high", "redis: protected-mode disabled")
+        b = facts.get("config_bind", "")
+        if b == "" or "0.0.0.0" in b or "*" in b or "::" == b:
+            add("high", "redis: listening on all interfaces (bind=%r)" % b)
+        add("high", "redis: CONFIG command enabled -> CONFIG SET dir/dbfilename + SAVE "
+                    "RCE chain possible; rename-command/ACL it")
+    else:
+        add("info", "redis: CONFIG appears renamed/disabled (good hardening) - "
+                    "bind/requirepass not readable")
+    dbs = redis_cmd(f, s, "DBSIZE")
+    if dbs and dbs[0] == ":":
+        facts["keys"] = dbs[1]
+        if dbs[1] not in ("0", None):
+            add("high", "redis: %s keys readable (data exposure)" % dbs[1])
+    acl = redis_cmd(f, s, "ACL LIST")
+    if acl and acl[0] == "*" and isinstance(acl[1], list):
+        rules = [x[1] for x in acl[1] if x and len(x) > 1 and x[1]]
+        users = [re.sub(r"^user (\S+).*", r"\1", r) for r in rules]
+        facts["acl_users"] = ",".join(users)[:120]
+        if any("nopass" in (r or "") for r in rules):
+            add("high", "redis: an ACL user is passwordless (nopass) - users: %s" % facts["acl_users"])
+    rep = redis_cmd(f, s, "INFO replication")
+    if rep and rep[0] == "$" and rep[1]:
+        for ln in rep[1].splitlines():
+            if ln.startswith("role:"):
+                facts["role"] = ln.split(":", 1)[1].strip()
+            elif ln.startswith("connected_slaves:"):
+                facts["connected_slaves"] = ln.split(":", 1)[1].strip()
+
+
 def audit_redis():
     s = connect()
     f = s.makefile("rb")
@@ -377,59 +517,7 @@ def audit_redis():
     if noauth:
         facts["auth"] = "NONE"
         add("critical", "redis: NO AUTHENTICATION - any client can run commands")
-        inf = redis_cmd(f, s, "INFO server")
-        if inf and inf[0] == "$" and inf[1]:
-            for ln in inf[1].splitlines():
-                if ln.startswith("redis_version:"):
-                    state["version"] = ln.split(":", 1)[1].strip()
-                elif ln.startswith("os:"):
-                    facts["os"] = ln.split(":", 1)[1].strip()
-                elif ln.startswith("config_file:"):
-                    facts["config_file"] = ln.split(":", 1)[1].strip()
-                elif ln.startswith("executable:"):
-                    facts["executable"] = ln.split(":", 1)[1].strip()
-        config_readable = False
-        for key in ("requirepass", "protected-mode", "bind", "dir"):
-            cg = redis_cmd(f, s, "CONFIG GET %s" % key)
-            if cg and cg[0] == "*" and isinstance(cg[1], list) and len(cg[1]) >= 2:
-                config_readable = True
-                facts["config_" + key] = cg[1][1][1] if cg[1][1] else ""
-        # Only assert bind/requirepass/CONFIG findings when CONFIG GET actually
-        # answered. If it was renamed/disabled (rename-command CONFIG "") every
-        # GET errors and a missing fact must NOT be read as a confirmed value.
-        if config_readable:
-            if facts.get("config_requirepass", "") == "":
-                add("critical", "redis: requirepass is empty")
-            if facts.get("config_protected-mode", "") == "no":
-                add("high", "redis: protected-mode disabled")
-            b = facts.get("config_bind", "")
-            if b == "" or "0.0.0.0" in b or "*" in b or "::" == b:
-                add("high", "redis: listening on all interfaces (bind=%r)" % b)
-            add("high", "redis: CONFIG command enabled -> CONFIG SET dir/dbfilename + SAVE "
-                        "RCE chain possible; rename-command/ACL it")
-        else:
-            add("info", "redis: CONFIG appears renamed/disabled (good hardening) - "
-                        "bind/requirepass not readable")
-        # read-only enumeration: key count, ACL users, replication topology
-        dbs = redis_cmd(f, s, "DBSIZE")
-        if dbs and dbs[0] == ":":
-            facts["keys"] = dbs[1]
-            if dbs[1] not in ("0", None):
-                add("high", "redis: %s keys readable with no auth (data exposure)" % dbs[1])
-        acl = redis_cmd(f, s, "ACL LIST")
-        if acl and acl[0] == "*" and isinstance(acl[1], list):
-            rules = [x[1] for x in acl[1] if x and len(x) > 1 and x[1]]
-            users = [re.sub(r"^user (\S+).*", r"\1", r) for r in rules]
-            facts["acl_users"] = ",".join(users)[:120]
-            if any("nopass" in (r or "") for r in rules):
-                add("high", "redis: an ACL user is passwordless (nopass) - users: %s" % facts["acl_users"])
-        rep = redis_cmd(f, s, "INFO replication")
-        if rep and rep[0] == "$" and rep[1]:
-            for ln in rep[1].splitlines():
-                if ln.startswith("role:"):
-                    facts["role"] = ln.split(":", 1)[1].strip()
-                elif ln.startswith("connected_slaves:"):
-                    facts["connected_slaves"] = ln.split(":", 1)[1].strip()
+        redis_enum(f, s)
         if ALLOW_WRITE:
             canary = "__dbaudit_%d__" % int(time.time())
             w = redis_cmd(f, s, "SET %s 1" % canary)
@@ -437,6 +525,19 @@ def audit_redis():
                 add("critical", "redis: WRITE access confirmed (canary key set) - data tamper / RCE risk")
                 redis_cmd(f, s, "DEL %s" % canary)
                 facts["canary"] = "set+deleted (cleaned up)"
+    elif AUTHED and facts.get("auth") in ("required", "protected-mode"):
+        # ONE authentication attempt via a RESP array (binary-safe), then read-only enum.
+        arr = "*3\r\n$4\r\nAUTH\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n" % (
+            len(CREDS_USER.encode()), CREDS_USER, len(CREDS_PASS.encode()), CREDS_PASS)
+        try:
+            s.sendall(arr.encode()); ar = resp_read(f)
+        except Exception:
+            ar = None
+        if ar and ar[0] == "+" and (ar[1] or "").upper() == "OK":
+            add("info", "redis: authenticated as %s - read-only enumeration (creds_source label only)" % CREDS_USER)
+            redis_enum(f, s)
+        else:
+            add("info", "redis: authentication failed for %s (neutral)" % CREDS_USER)
     best_effort_tls()
     eol_hint("redis", state["version"])
     try:
@@ -465,6 +566,64 @@ def http_get(scheme, path):
         return e.code, body
     except Exception as e:
         return None, str(e)
+
+
+def http_get_full(scheme, path, auth=None):
+    # additive variant returning (code, headers_dict, body); adds HTTP Basic when auth=(u,p).
+    import urllib.request
+    import urllib.error
+    url = "%s://%s:%d%s" % (scheme, HOST, PORT, path)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    hdrs = {"User-Agent": "db-audit"}
+    if auth:
+        hdrs["Authorization"] = "Basic " + _b64.b64encode(("%s:%s" % auth).encode()).decode()
+    req = urllib.request.Request(url, headers=hdrs)
+    try:
+        r = urllib.request.urlopen(req, timeout=TMO, context=ctx)
+        hd = {k.lower(): v for k, v in r.getheaders()}
+        return r.getcode(), hd, r.read(65536).decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        try:
+            hd = {k.lower(): v for k, v in e.getheaders()}
+        except Exception:
+            hd = {}
+        try:
+            body = e.read(2048).decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return e.code, hd, body
+    except Exception as e:
+        return None, {}, str(e)
+
+
+# --- SCRAM (RFC 5802) client — shared by the authenticated postgres & mongo paths.
+# One mechanism, one exchange, no fallback. The password builds the client proof only;
+# it is never stored in facts/problems/out and never printed.
+def _scram_hashfn(mech):
+    return {"SHA-1": hashlib.sha1, "SHA-256": hashlib.sha256}[mech]
+
+def scram_client_first(user):
+    nonce = os.urandom(16).hex()
+    u = user.replace("=", "=3D").replace(",", "=2C")
+    bare = "n=%s,r=%s" % (u, nonce)
+    return "n,," + bare, bare, nonce
+
+def scram_client_final(mech, password, nonce, client_first_bare, server_first):
+    hf = _scram_hashfn(mech)
+    d = dict(x.split("=", 1) for x in server_first.split(",") if "=" in x)
+    rnonce = d["r"]; salt = _b64.b64decode(d["s"]); iters = int(d["i"])
+    if not rnonce.startswith(nonce):
+        raise ValueError("SCRAM server-nonce mismatch")
+    salted = hashlib.pbkdf2_hmac(hf().name, password.encode(), salt, iters)
+    client_key = hmac.new(salted, b"Client Key", hf).digest()
+    stored_key = hf(client_key).digest()
+    cfinal_noproof = "c=biws,r=%s" % rnonce          # biws = base64("n,,")
+    auth_msg = (client_first_bare + "," + server_first + "," + cfinal_noproof).encode()
+    client_sig = hmac.new(stored_key, auth_msg, hf).digest()
+    proof = bytes(a ^ b for a, b in zip(client_key, client_sig))
+    return cfinal_noproof + ",p=" + _b64.b64encode(proof).decode()
 
 
 def audit_es():
@@ -525,6 +684,16 @@ def audit_es():
     elif code in (401, 403):
         facts["auth"] = "required"
         add("info", "elasticsearch: authentication required (HTTP %d)" % code)
+        if AUTHED:
+            ac, ah, ab = http_get_full(scheme, "/", (CREDS_USER, CREDS_PASS))
+            if ac == 200:
+                add("info", "elasticsearch: authenticated as %s - cluster metadata readable (creds_source label only)" % CREDS_USER)
+                try:
+                    state["version"] = (json.loads(ab).get("version") or {}).get("number")
+                except Exception:
+                    pass
+            else:
+                add("info", "elasticsearch: authentication failed for %s (HTTP %s, neutral)" % (CREDS_USER, ac))
     else:
         facts["http_code"] = code
     if scheme == "http":
@@ -588,7 +757,105 @@ def audit_pg():
             facts.setdefault("startup_error", str(e)[:80])
     if state["tls"] == "unavailable" and str(facts.get("auth", "")).startswith("password"):
         add("high", "postgresql: cleartext password auth AND no TLS offered")
+    if AUTHED:
+        pg_authed()
     eol_hint("postgres", state["version"])
+
+
+def _pg_msg(s):
+    t = recvall(s, 1)
+    if not t:
+        return None, b""
+    ln = struct.unpack("!I", recvall(s, 4))[0]
+    return t, recvall(s, max(0, min(ln - 4, 65536)))
+
+def pg_authed():
+    # ONE authentication exchange with the server-advertised method (md5 or SASL/
+    # SCRAM-SHA-256 — no fallback), then a read-only role check. Never writes.
+    try:
+        s = connect()
+    except Exception as e:
+        facts["authed_error"] = str(e)[:80]; return
+    try:
+        user = CREDS_USER
+        params = ("user\x00%s\x00database\x00%s\x00\x00" % (user, user)).encode()
+        s.sendall(struct.pack("!I", 8 + len(params)) + struct.pack("!I", 196608) + params)
+        authed_ok = False
+        for _ in range(8):
+            t, data = _pg_msg(s)
+            if t is None:
+                break
+            if t == b"R":
+                code = struct.unpack("!I", data[:4])[0]
+                if code == 0:
+                    authed_ok = True; break
+                elif code == 3:                                   # cleartext
+                    pw = CREDS_PASS.encode() + b"\x00"
+                    s.sendall(b"p" + struct.pack("!I", 4 + len(pw)) + pw)
+                elif code == 5:                                   # md5
+                    salt = data[4:8]
+                    inner = hashlib.md5(CREDS_PASS.encode() + user.encode()).hexdigest()
+                    tok = b"md5" + hashlib.md5(inner.encode() + salt).hexdigest().encode() + b"\x00"
+                    s.sendall(b"p" + struct.pack("!I", 4 + len(tok)) + tok)
+                elif code == 10:                                  # SASL
+                    mechs = [m for m in data[4:].split(b"\x00") if m]
+                    if b"SCRAM-SHA-256" not in mechs:
+                        facts["authed_error"] = "SCRAM-SHA-256 not offered"; break
+                    cfirst, cbare, nonce = scram_client_first(user)
+                    ir = b"SCRAM-SHA-256\x00" + struct.pack("!I", len(cfirst)) + cfirst.encode()
+                    s.sendall(b"p" + struct.pack("!I", 4 + len(ir)) + ir)
+                    t2, d2 = _pg_msg(s)
+                    if not (t2 == b"R" and struct.unpack("!I", d2[:4])[0] == 11):
+                        facts["authed_error"] = "SCRAM: expected server-first"; break
+                    cfinal = scram_client_final("SHA-256", CREDS_PASS, nonce, cbare, d2[4:].decode("utf-8", "replace"))
+                    s.sendall(b"p" + struct.pack("!I", 4 + len(cfinal)) + cfinal.encode())
+                    t3, d3 = _pg_msg(s)
+                    if t3 == b"R" and struct.unpack("!I", d3[:4])[0] == 12:
+                        continue                                  # next message is AuthenticationOk
+                    facts["authed_error"] = "SCRAM: no final"; break
+                else:
+                    facts["authed_error"] = "auth method R:%d unsupported in stdlib" % code; break
+            elif t == b"E":
+                facts["authed_error"] = data.replace(b"\x00", b" ").decode("utf-8", "replace").strip()[:120]
+                break
+        if authed_ok:
+            add("info", "postgresql: authenticated as %s - read-only role check (creds_source label only)" % user)
+            q = (b"SELECT current_user, version(), "
+                 b"coalesce((SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user),'?')\x00")
+            s.sendall(b"Q" + struct.pack("!I", 4 + len(q)) + q)
+            cols = []
+            for _ in range(24):
+                t, data = _pg_msg(s)
+                if t is None or t == b"Z":
+                    break
+                if t == b"D":
+                    nc = struct.unpack("!H", data[:2])[0]; off = 2; row = []
+                    for _c in range(nc):
+                        cl = struct.unpack("!i", data[off:off + 4])[0]; off += 4
+                        if cl < 0:
+                            row.append(None)
+                        else:
+                            row.append(data[off:off + cl].decode("utf-8", "replace")); off += cl
+                    cols = row
+                elif t == b"E":
+                    facts["authed_query_error"] = data.replace(b"\x00", b" ").decode("utf-8", "replace").strip()[:120]
+                    break
+            if cols:
+                facts["authed_user"] = cols[0] if cols else None
+                if len(cols) > 1 and cols[1]:
+                    m = re.search(r"PostgreSQL (\d+\.\d+)", cols[1])
+                    if m and not state["version"]:
+                        state["version"] = m.group(1)
+                if len(cols) > 2 and (cols[2] or "").lower() in ("t", "true"):
+                    add("high", "postgresql: authenticated role %s is SUPERUSER" % user)
+        else:
+            add("info", "postgresql: authentication failed for %s (neutral)" % user)
+        try:
+            s.sendall(b"X\x00\x00\x00\x04"); s.close()
+        except Exception:
+            pass
+    except Exception as e:
+        facts.setdefault("authed_error", str(e)[:80])
 
 
 # ----------------------------------------------------------------- MongoDB
@@ -736,6 +1003,9 @@ def audit_mongo():
                 facts["max_wire"] = r.get("maxWireVersion")
     except Exception as e:
         facts.setdefault("hello_error", str(e)[:60])
+    if AUTHED:
+        add("info", "mongodb: authenticated SCRAM enumeration is not performed by the stdlib engine "
+                    "(binary SASL payloads); authenticate with a native client (mongosh) manually — pre-auth posture reported (creds_source label only)")
     try:
         s.close()
     except Exception:
@@ -810,6 +1080,11 @@ def audit_mysql(service):
     if not (caps & 0x00008000):                 # CLIENT_SECURE_CONNECTION
         add("medium", "%s: pre-4.1 secure-connection capability absent (very old/weak server)" % service)
     facts["server_version"] = state["version"]
+    if AUTHED:
+        # caching_sha2_password (MySQL 8 default) cannot complete over non-TLS in stdlib;
+        # report the capability gap rather than shipping a fragile handshake.
+        add("info", "%s: authenticated check needs TLS/a native client for %s; pre-auth posture reported (creds_source label only)"
+            % (service, facts.get("auth_plugin", "the server auth plugin")))
     eol_hint(service, state["version"])
 
 
@@ -882,6 +1157,8 @@ def audit_mssql():
     except Exception as e:
         facts["prelogin_error"] = str(e)[:80]
     facts["sa_empty_test"] = "run nmap ms-sql-empty-password / sqlcmd for sa blank-password"
+    if AUTHED:
+        add("info", "mssql: authenticated SQL-login check needs a native client (sqlcmd) — not shelled out to; pre-auth PRELOGIN posture reported (creds_source label only)")
     eol_hint("mssql", state["version"])
 
 
@@ -970,6 +1247,16 @@ def audit_couchdb():
     elif ca in (401, 403):
         facts["auth"] = "required"
         add("info", "couchdb: authentication required (HTTP %d)" % ca)
+        if AUTHED:
+            ac, ah, ab = http_get_full(scheme, "/_all_dbs", (CREDS_USER, CREDS_PASS))
+            if ac == 200:
+                try:
+                    facts["db_count"] = len(json.loads(ab))
+                except Exception:
+                    pass
+                add("info", "couchdb: authenticated as %s - %s database(s) listable (creds_source label only)" % (CREDS_USER, facts.get("db_count", "?")))
+            else:
+                add("info", "couchdb: authentication failed for %s (HTTP %s, neutral)" % (CREDS_USER, ac))
     # _config exposure: admin password hashes, secrets, OS-daemon RCE surface
     cc, _cb = http_get(scheme, "/_config")
     if cc == 200:
@@ -989,8 +1276,256 @@ def audit_couchdb():
     eol_hint("couchdb", state["version"])
 
 
+# ===================== gated breadth engines (--breadth) =====================
+def audit_oracle():
+    # Benign TNS CONNECT only. We NEVER emit a listener COMMAND verb
+    # (service_register/_update, reload, stop, status) — those change listener state.
+    # Any version in the reply is parsed read-only; CVE-2012-1675 is an advisory, not a claim.
+    try:
+        s = connect()
+    except Exception as e:
+        facts["error"] = str(e)[:100]; return
+    try:
+        cd = (b"(DESCRIPTION=(CONNECT_DATA=(SERVICE_NAME=arsenal-probe))"
+              b"(ADDRESS=(PROTOCOL=TCP)(HOST=" + HOST.encode() + b")(PORT=" + str(PORT).encode() + b")))")
+        params = struct.pack(">HHHHHHHHHHI", 0x0139, 0x012C, 0, 0x0800, 0x7FFF, 0x7F08, 0, 1, len(cd), 0x3A, 0)
+        pad = b"\x00" * (58 - 8 - len(params))
+        total = 58 + len(cd)
+        pkt = struct.pack(">HHBBH", total, 0, 1, 0, 0) + params + pad + cd
+        s.sendall(pkt)
+        resp = recvall(s, 8)
+        if len(resp) >= 5:
+            state["reachable"] = True
+            ptype = resp[4]
+            try:
+                ln = struct.unpack(">H", resp[0:2])[0]
+                blob = resp + recvall(s, max(0, min(ln, 8192) - 8))
+            except Exception:
+                blob = resp
+            facts["tns_packet"] = {2: "ACCEPT", 4: "REFUSE", 5: "REDIRECT", 11: "RESEND", 12: "MARKER"}.get(ptype, str(ptype))
+            add("info", "oracle: TNS listener present (packet type %s)" % facts["tns_packet"])
+            m = re.search(rb"(\d+\.\d+\.\d+\.\d+\.\d+)", blob) or re.search(rb"Version (\d+\.\d+\.\d+\.\d+)", blob)
+            if m:
+                state["version"] = m.group(1).decode("latin1")
+                add("low", "oracle: TNS listener discloses version %s (information disclosure)" % state["version"])
+            add("info", "oracle: unpatched listeners may permit TNS poisoning (CVE-2012-1675) — verify VALID_NODE_CHECKING_REGISTRATION / dynamic_registration config")
+            if AUTHED:
+                add("info", "oracle: authenticated login uses proprietary O5LOGON (not possible in stdlib) — authenticate manually with a native client; pre-auth posture reported")
+        s.close()
+    except Exception as e:
+        facts["error"] = str(e)[:100]
+    eol_hint("oracle", state["version"])
+
+
+def _cql_frame(opcode, body=b"", stream=1, version=0x04):
+    return struct.pack(">BBhBI", version, 0, stream, opcode, len(body)) + body
+
+def _cql_read(s):
+    hdr = recvall(s, 9)
+    if len(hdr) < 9:
+        return None, b""
+    opcode = hdr[4]
+    ln = struct.unpack(">I", hdr[5:9])[0]
+    return opcode, recvall(s, min(ln, 65536))
+
+def _cql_str(sv):
+    b = sv.encode(); return struct.pack(">H", len(b)) + b
+
+def audit_cassandra():
+    try:
+        s = connect()
+    except Exception as e:
+        facts["error"] = str(e)[:100]; return
+    try:
+        s.sendall(_cql_frame(0x05))                               # OPTIONS
+        op, body = _cql_read(s)
+        if op is None:
+            facts["error"] = "no CQL response"; s.close(); return
+        state["reachable"] = True
+        cqlver = "3.0.0"
+        if op == 0x06:                                            # SUPPORTED (string multimap)
+            try:
+                off = 2; n = struct.unpack(">H", body[0:2])[0]
+                for _ in range(n):
+                    kl = struct.unpack(">H", body[off:off + 2])[0]; off += 2
+                    k = body[off:off + kl].decode("latin1"); off += kl
+                    vl = struct.unpack(">H", body[off:off + 2])[0]; off += 2
+                    vals = []
+                    for _ in range(vl):
+                        sl = struct.unpack(">H", body[off:off + 2])[0]; off += 2
+                        vals.append(body[off:off + sl].decode("latin1")); off += sl
+                    if k == "CQL_VERSION" and vals:
+                        cqlver = vals[0]; facts["cql_version"] = vals[0]
+            except Exception:
+                pass
+        body = struct.pack(">H", 1) + _cql_str("CQL_VERSION") + _cql_str(cqlver)
+        s.sendall(_cql_frame(0x01, body))                         # STARTUP
+        op, body = _cql_read(s)
+        if op == 0x02:                                            # READY -> no auth
+            add("critical", "cassandra: AllowAllAuthenticator — CQL STARTUP accepted with NO authentication")
+        elif op == 0x03:                                          # AUTHENTICATE
+            authr = ""
+            try:
+                al = struct.unpack(">H", body[0:2])[0]; authr = body[2:2 + al].decode("latin1")
+            except Exception:
+                pass
+            facts["authenticator"] = authr or "required"
+            add("info", "cassandra: authentication required (%s)" % (authr or "?"))
+            if AUTHED:
+                sasl = b"\x00" + CREDS_USER.encode() + b"\x00" + CREDS_PASS.encode()  # SASL PLAIN
+                s.sendall(_cql_frame(0x0F, struct.pack(">i", len(sasl)) + sasl))      # AUTH_RESPONSE [bytes]
+                op2, _b = _cql_read(s)
+                add("info", "cassandra: authenticated as %s — read-only (creds_source label only)" % CREDS_USER
+                    if op2 == 0x10 else "cassandra: authentication failed for %s (neutral)" % CREDS_USER)
+        elif op == 0x00:
+            add("info", "cassandra: server returned ERROR to STARTUP")
+        if facts.get("cql_version"):
+            add("info", "cassandra: if user-defined functions are enabled, authenticated UDF RCE surface (CVE-2021-44521) — verify enable_user_defined_functions")
+        s.close()
+    except Exception as e:
+        facts["error"] = str(e)[:100]
+    eol_hint("cassandra", state["version"])
+
+
+def audit_etcd():
+    auth = (CREDS_USER, CREDS_PASS) if AUTHED else None
+    scheme = "http"
+    code, hd, body = http_get_full("http", "/version", auth)
+    if code is None:
+        code, hd, body = http_get_full("https", "/version", auth); scheme = "https"
+    if code is None:
+        facts["error"] = str(body)[:100]; return
+    state["reachable"] = True; facts["scheme"] = scheme
+    if code == 200:
+        try:
+            j = json.loads(body); state["version"] = j.get("etcdserver"); facts["etcdcluster"] = j.get("etcdcluster")
+        except Exception:
+            pass
+    c2, h2, b2 = http_get_full(scheme, "/v2/keys?recursive=false", auth)
+    if c2 == 200:
+        try:
+            node = json.loads(b2).get("node", {})
+            nkeys = len(node.get("nodes", [])) if isinstance(node.get("nodes"), list) else 0
+            if AUTHED:
+                add("info", "etcd: /v2/keys readable as %s (%d top-level key(s))" % (CREDS_USER, nkeys))
+            else:
+                add("critical", "etcd: /v2/keys readable WITHOUT authentication (%d top-level key(s)) — cluster/secret/k8s-state exposure" % nkeys)
+        except Exception:
+            pass
+    c3, h3, b3 = http_get_full(scheme, "/v2/members", auth)
+    if c3 == 200 and '"clientURLs"' in (b3 or "") and not AUTHED:
+        add("high", "etcd: /v2/members discloses cluster topology unauthenticated; version %s — review CVE-2020-15106 / CVE-2020-15112 / CVE-2020-15113" % (state["version"] or "?"))
+    if scheme == "http":
+        add("medium", "etcd: served over cleartext HTTP (no TLS)")
+    eol_hint("etcd", state["version"])
+
+
+def audit_clickhouse():
+    import urllib.parse
+    auth = (CREDS_USER, CREDS_PASS) if AUTHED else None
+    scheme = "http"; q = urllib.parse.quote("SELECT version()")
+    code, hd, body = http_get_full("http", "/?query=" + q, auth)
+    if code is None:
+        code, hd, body = http_get_full("https", "/?query=" + q, auth); scheme = "https"
+    if code is None:
+        facts["error"] = str(body)[:100]; return
+    state["reachable"] = True; facts["scheme"] = scheme
+    ver = (body or "").strip()
+    if code == 200 and re.match(r"^\d+\.\d+", ver):
+        state["version"] = ver
+        c2, h2, b2 = http_get_full(scheme, "/?query=" + urllib.parse.quote("SELECT currentUser()"), auth)
+        cu = (b2 or "").strip() if c2 == 200 else "?"
+        if AUTHED:
+            add("info", "clickhouse: authenticated as %s — version %s (currentUser=%s)" % (CREDS_USER, ver, cu))
+        else:
+            add("critical", "clickhouse: default user answers SELECT version() over HTTP without a password (version %s, currentUser=%s)" % (ver, cu))
+    elif code in (401, 403, 516):
+        facts["auth"] = "required"; add("info", "clickhouse: authentication required (HTTP %d)" % code)
+    if scheme == "http":
+        add("medium", "clickhouse: served over cleartext HTTP (no TLS)")
+    eol_hint("clickhouse", state["version"])
+
+
+def audit_influxdb():
+    import urllib.parse
+    auth = (CREDS_USER, CREDS_PASS) if AUTHED else None
+    scheme = "http"
+    code, hd, body = http_get_full("http", "/ping", auth)
+    if code is None:
+        code, hd, body = http_get_full("https", "/ping", auth); scheme = "https"
+    if code is None:
+        facts["error"] = str(body)[:100]; return
+    state["reachable"] = True; facts["scheme"] = scheme
+    state["version"] = hd.get("x-influxdb-version")
+    c2, h2, b2 = http_get_full(scheme, "/query?q=" + urllib.parse.quote("SHOW DATABASES"), auth)
+    parsed = False
+    if c2 == 200:
+        try:
+            parsed = "results" in json.loads(b2)
+        except Exception:
+            parsed = False
+    if parsed:
+        if AUTHED:
+            add("info", "influxdb: authenticated as %s — SHOW DATABASES ok; version %s" % (CREDS_USER, state["version"] or "?"))
+        else:
+            add("critical", "influxdb: /query SHOW DATABASES answered WITHOUT authentication (auth not enabled); version %s — 1.x JWT empty-secret bypass surface (CVE-2019-20933)" % (state["version"] or "?"))
+    elif c2 in (401, 403):
+        facts["auth"] = "required"; add("info", "influxdb: authentication required (HTTP %d)" % c2)
+    if scheme == "http":
+        add("medium", "influxdb: served over cleartext HTTP (no TLS)")
+    eol_hint("influxdb", state["version"])
+
+
+def audit_neo4j():
+    # Bolt port -> handshake only (proves the port speaks Bolt; auth is in HELLO -> INFO).
+    # HTTP port -> version discovery (served pre-auth by design -> INFO) + a GATED endpoint
+    # check: HIGH only when a protected path answers 200 WITHOUT credentials.
+    if PORT == 7687:
+        try:
+            s = connect()
+            s.sendall(b"\x60\x60\xb0\x17" + struct.pack(">IIII", 0x00000104, 0x00000004, 0x00000003, 0))
+            r = recvall(s, 4); s.close()
+            if len(r) == 4:
+                state["reachable"] = True
+                ver = struct.unpack(">I", r)[0]
+                add("info", "neo4j: Bolt handshake confirmed (agreed version dword 0x%08x); auth occurs in HELLO" % ver
+                    if ver else "neo4j: Bolt present but no common protocol version")
+        except Exception as e:
+            facts["error"] = str(e)[:100]
+        return
+    auth = (CREDS_USER, CREDS_PASS) if AUTHED else None
+    scheme = "http"
+    code, hd, body = http_get_full("http", "/", auth)
+    if code is None:
+        code, hd, body = http_get_full("https", "/", auth); scheme = "https"
+    if code is None:
+        facts["error"] = str(body)[:100]; return
+    state["reachable"] = True; facts["scheme"] = scheme
+    if code == 200:
+        try:
+            state["version"] = json.loads(body).get("neo4j_version")
+        except Exception:
+            pass
+        add("info", "neo4j: HTTP endpoint present, version %s (discovery doc is served pre-auth by design)" % (state["version"] or "?"))
+    gc, gh, gb = http_get_full(scheme, "/db/data/", None)
+    if gc == 200 and not AUTHED:
+        add("high", "neo4j: data/management endpoint /db/data/ answered 200 WITHOUT credentials — review unauth RCE CVE-2021-34371")
+    elif AUTHED:
+        ac, ah, ab = http_get_full(scheme, "/db/data/", auth)
+        if ac == 200:
+            add("info", "neo4j: authenticated as %s — /db/data/ reachable" % CREDS_USER)
+    if scheme == "http":
+        add("medium", "neo4j: served over cleartext HTTP (no TLS)")
+    eol_hint("neo4j", state["version"])
+
+
 # ------------------------------------------------------------------- dispatch
 try:
+    if DB in BREADTH_ENGINES and not BREADTH:
+        # defence-in-depth: the bash main loop already refuses this before any I/O
+        print(json.dumps({"tool": "db-audit", "host": HOST, "port": PORT, "service": DB,
+                          "reachable": False, "problems": ["[INFO] %s is a gated breadth engine (needs --breadth)" % DB]}))
+        sys.exit(0)
     if DB in ("mysql", "mariadb"):
         audit_mysql(DB)
     elif DB == "mssql":
@@ -1007,6 +1542,18 @@ try:
         audit_memcached()
     elif DB == "couchdb":
         audit_couchdb()
+    elif DB == "oracle":
+        audit_oracle()
+    elif DB == "cassandra":
+        audit_cassandra()
+    elif DB == "etcd":
+        audit_etcd()
+    elif DB == "clickhouse":
+        audit_clickhouse()
+    elif DB == "influxdb":
+        audit_influxdb()
+    elif DB == "neo4j":
+        audit_neo4j()
     else:
         print(json.dumps({"tool": "db-audit", "host": HOST, "port": PORT,
                           "problems": ["[CRITICAL] unknown engine %r" % DB]}))
@@ -1028,12 +1575,17 @@ finding = SEV.index(sevmax) >= SEV.index("low")
 # product / cpe / engine -> graph_build + cve-lookup/vulndb anchor (default-on)
 PRODUCT_MAP = {"mysql": "mysql", "mariadb": "mariadb", "mssql": "microsoft sql server",
                "postgres": "postgresql", "mongodb": "mongodb", "redis": "redis",
-               "elasticsearch": "elasticsearch", "memcached": "memcached", "couchdb": "couchdb"}
+               "elasticsearch": "elasticsearch", "memcached": "memcached", "couchdb": "couchdb",
+               "oracle": "oracle database", "cassandra": "cassandra", "etcd": "etcd",
+               "clickhouse": "clickhouse", "influxdb": "influxdb", "neo4j": "neo4j"}
 CPE_VENDOR = {"mysql": ("oracle", "mysql"), "mariadb": ("mariadb", "mariadb"),
               "mssql": ("microsoft", "sql_server"), "postgres": ("postgresql", "postgresql"),
               "mongodb": ("mongodb", "mongodb"), "redis": ("redis", "redis"),
               "elasticsearch": ("elastic", "elasticsearch"), "memcached": ("memcached", "memcached"),
-              "couchdb": ("apache", "couchdb")}
+              "couchdb": ("apache", "couchdb"),
+              "oracle": ("oracle", "database_server"), "cassandra": ("apache", "cassandra"),
+              "etcd": ("etcd", "etcd"), "clickhouse": ("clickhouse", "clickhouse"),
+              "influxdb": ("influxdata", "influxdb"), "neo4j": ("neo4j", "neo4j")}
 product = PRODUCT_MAP.get(DB, DB)
 cpe = ""
 if DB in CPE_VENDOR:
@@ -1060,6 +1612,10 @@ out = {
     "facts": facts,
     "problems": problems,
 }
+# authed fields are LABEL-ONLY; CREDS_PASS is never placed into out.
+if AUTHED or CREDS_SRC:
+    out["authenticated"] = AUTHED
+    out["creds_source"] = CREDS_SRC or None
 print(json.dumps(out))
 PYBACKEND
 }
@@ -1080,6 +1636,10 @@ if d.get("product"):
     print("FACT\tproduct = %s" % d.get("product"))
 if d.get("cpe"):
     print("FACT\tcpe = %s" % d.get("cpe"))
+if d.get("authenticated") is not None:
+    print("FACT\tauthenticated = %s" % ("yes" if d.get("authenticated") else "no"))
+if d.get("creds_source"):
+    print("FACT\tcreds_source = %s" % d.get("creds_source"))
 order = ["auth", "keys", "acl_users", "role", "connected_slaves",
          "cluster_name", "index_count", "doc_count", "es_status", "es_nodes", "snapshot_repos",
          "db_count", "config", "cluster_nodes",
@@ -1087,7 +1647,9 @@ order = ["auth", "keys", "acl_users", "role", "connected_slaves",
          "mc_items", "mc_bytes", "mc_conns", "udp",
          "server_version", "capabilities", "auth_plugin", "encryption_token", "browser",
          "config_requirepass", "config_protected-mode", "config_bind",
-         "config_dir", "os", "startup_error", "nmap"]
+         "config_dir", "os", "startup_error", "nmap",
+         "scheme", "etcdcluster", "authenticator", "cql_version", "tns_packet",
+         "authed_user", "authed_error", "authed_query_error"]
 for k in order:
     v = f.get(k)
     if v not in (None, ""):
@@ -1156,8 +1718,10 @@ resolve_target() {
 
 # ---------------------------------------------------------------------- main --
 # Authorized-use banner to stderr (never pollutes stdout / --json).
-printf '%s[db-audit]%s authorized / lab use only — read-only unless --allow-destructive\n' \
+printf '%s[db-audit]%s authorized / lab use only — read-only unless --allow-destructive (--breadth and --creds* stay read-only)\n' \
     "${C_DIM}" "${C_RST}" >&2
+[[ ${AUTHED_REQUESTED} -eq 1 ]] && printf '%s[db-audit]%s authenticated read-only posture as %s — ONE login attempt per engine, no spray, no mutation; the target logs this\n' \
+    "${C_DIM}" "${C_RST}" "${CREDS_SRC:-$CREDS_USER}" >&2
 
 [[ ${JSON} -eq 0 ]] && info "db-audit — ${#TARGETS[@]} target(s), timeout ${TIMEOUT}s$( [[ $ALLOW_DESTRUCTIVE -eq 1 ]] && echo ' [DESTRUCTIVE PROBES ON]' )"
 
@@ -1168,6 +1732,16 @@ for raw in "${TARGETS[@]}"; do
         EXIT_CODE=1; continue
     fi
     host="$REPLY_HOST"; port="$REPLY_PORT"; dbtype="$REPLY_TYPE"
+
+    # breadth engines fail CLOSED: refused here, BEFORE any nmap/engine network contact
+    case "$dbtype" in
+        oracle|cassandra|etcd|clickhouse|influxdb|neo4j)
+            if [[ ${BREADTH} -ne 1 ]]; then
+                err "'${dbtype}' is a gated breadth engine; pass --breadth to enable (read-only version/topology only)"
+                [[ ${JSON} -eq 1 ]] && printf '{"tool":"db-audit","host":"%s","port":"%s","service":"%s","reachable":false,"problems":["[INFO] %s is a gated breadth engine (needs --breadth)"]}\n' "${host//\"/}" "${port//\"/}" "$dbtype" "$dbtype"
+                EXIT_CODE=1; continue
+            fi ;;
+    esac
 
     nnote=""; nfind=""
     if have nmap && [[ $NO_NMAP -eq 0 ]]; then
