@@ -122,6 +122,9 @@ gate "appsec/webscan-auth.sh" 'DO_ACTIVE=0' "webscan-auth injection handoff defa
 gate "appsec/webscan-auth.sh" 'same_origin\(url\): h.update\(sess\)' "webscan-auth session is same-origin-only"
 gate "appsec/webscan-auth.sh" 'hops<5' "webscan-auth follows redirects manually (no cross-origin leak on follow)"
 gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
+gate "kerberos/kerb-audit.sh" 'DO_ETYPE_PROBE=0' "kerberos etype oracle defaults OFF (--etype-probe)"
+gate "kerberos/kerb-audit.sh" '\[\[ \$\{DO_ETYPE_PROBE\} -eq 1 \]\]' "kerberos etype-probe runs only behind --etype-probe"
+gate "kerberos/kerb-audit.sh" 'etype_verdict' "kerberos etype-probe reads reply tag only (etype_verdict, no enc-part decode / no roast)"
 
 # ---- summary ---------------------------------------------------------------
 printf '\n%s%d passed%s, %s%d failed%s\n' "$G" "$PASS" "$Z" "$([[ $FAIL -gt 0 ]] && echo "$R")" "$FAIL" "$Z"

@@ -31,6 +31,7 @@
 #     ./kerb-audit.sh -r CORP.LOCAL -d 10.0.0.5 --user alice --user bob
 #     ./kerb-audit.sh -r CORP.LOCAL -d dc01 -u users.txt --json
 #     ./kerb-audit.sh -r CORP.LOCAL -d dc01 --creds 'svc_acct:Passw0rd!' --spn
+#     ./kerb-audit.sh -r CORP.LOCAL -d dc01 --user alice --etype-probe   # gated per-account etype oracle
 #
 set -uo pipefail
 
@@ -41,6 +42,7 @@ TIMEOUT=8
 JSON=0
 DO_SPN=0
 ROAST=0
+DO_ETYPE_PROBE=0
 PREFER_NMAP=1
 CREDS=""
 USERS=()
@@ -61,7 +63,7 @@ section() { printf '\n%s%s== %s ==%s\n' "${C_BOLD}" "${C_C}" "$*" "${C_RST}"; }
 have()    { command -v "$1" >/dev/null 2>&1; }
 jesc()    { local s="${1//$'\r'/}"; s="${s//$'\t'/ }"; s="${s//$'\n'/ }"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="$(printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037\177')"; printf '%s' "$s"; }
 
-usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -75,6 +77,7 @@ while [[ $# -gt 0 ]]; do
         --creds)      CREDS="${2:?}"; shift 2 ;;
         --spn)        DO_SPN=1; shift ;;
         --roast)      DO_SPN=1; ROAST=1; shift ;;
+        --etype-probe) DO_ETYPE_PROBE=1; shift ;;
         -p|--port)    PORT="${2:?}"; shift 2 ;;
         -t|--timeout) TIMEOUT="${2:?}"; shift 2 ;;
         --no-nmap)    PREFER_NMAP=0; shift ;;
@@ -137,15 +140,15 @@ def GTIME(s): return tlv(0x18, s.encode())            # GeneralizedTime
 def principal(ntype, names):
     return SEQ(ctx(0, INT(ntype)) + ctx(1, SEQOF([GSTR(n) for n in names])))
 
-def as_req(user, realm):
+def as_req(user, realm, etypes=(23, 18, 17)):
     kdc_opts = ctx(0, tlv(0x03, b"\x00\x40\x81\x00\x10"))     # fwd/renew/renew-ok
     cname    = ctx(1, principal(1, [user]))                    # NT-PRINCIPAL
     realm_f  = ctx(2, GSTR(realm))
     sname    = ctx(3, principal(2, ["krbtgt", realm]))         # NT-SRV-INST
     till     = ctx(5, GTIME("20370913024805Z"))
     nonce    = ctx(7, INT(random.randint(0, 0x7fffffff)))
-    etypes   = ctx(8, SEQOF([INT(23), INT(18), INT(17)]))      # RC4, AES256, AES128
-    body     = ctx(4, SEQ(kdc_opts + cname + realm_f + sname + till + nonce + etypes))
+    etype_f  = ctx(8, SEQOF([INT(e) for e in etypes]))         # offered etypes (default RC4,AES256,AES128)
+    body     = ctx(4, SEQ(kdc_opts + cname + realm_f + sname + till + nonce + etype_f))
     kdc_req  = SEQ(ctx(1, INT(5)) + ctx(2, INT(10)) + body)    # pvno=5 msg-type=10
     return tlv(0x6a, kdc_req)                                  # [APPLICATION 10]
 
@@ -198,8 +201,8 @@ def parse_methoddata(mdata):
         pass
     return types, etypes, salts
 
-def send_asreq(host, port, timeout, user, realm):
-    pkt = as_req(user, realm)
+def send_asreq(host, port, timeout, user, realm, etypes=(23, 18, 17)):
+    pkt = as_req(user, realm, etypes)
     s = socket.create_connection((host, port), timeout); s.settimeout(timeout)
     s.sendall(struct.pack(">I", len(pkt)) + pkt)
     ln = s.recv(4)
@@ -254,6 +257,25 @@ def classify(data, user, realm):
             pass
     return out
 
+def etype_verdict(data):
+    # etype oracle: TAG-ONLY verdict. An etype counts as "supported" ONLY when the
+    # KDC issued a real AS-REP (tag 0x6b) for a single-etype pre-auth-less AS-REQ;
+    # KDC_ERR_ETYPE_NOSUPP (14) => rejected; PREAUTH_REQUIRED (25) and everything
+    # else => inconclusive (the KDC never reached etype selection). This NEVER
+    # decodes the AS-REP enc-part, so no roastable/hash material is ever computed.
+    if not data: return "inconclusive"
+    try:
+        tag, app, _ = rd_tlv(data, 0)
+        if tag == 0x6b: return "supported"               # genuine AS-REP issued in this etype
+        if tag == 0x7e:                                  # KRB-ERROR
+            _, seqc, _ = rd_tlv(app, 0)
+            ec = find_ctx(seqc, 0xA6)
+            code = int.from_bytes(rd_tlv(ec, 0)[1], "big") if ec is not None else -1
+            return "rejected" if code == 14 else "inconclusive"
+    except Exception:
+        return "inconclusive"
+    return "inconclusive"
+
 def main():
     cmd, realm, host, port, timeout = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), float(sys.argv[5])
     if cmd == "probe":
@@ -283,6 +305,25 @@ def main():
             except Exception as e:
                 print(json.dumps({"user": u, "status": "error", "error": str(e)}))
             sys.stdout.flush()
+    elif cmd == "etypeprobe":
+        # GATED per-account etype oracle: one pre-auth-less single-etype AS-REQ per
+        # candidate; verdict via etype_verdict() (tag-only — never decodes/roasts).
+        CAND = [(1, "des-cbc-crc"), (3, "des-cbc-md5"), (23, "rc4-hmac"),
+                (24, "rc4-hmac-exp"), (17, "aes128-cts"), (18, "aes256-cts")]
+        line = sys.stdin.readline().strip()
+        princ = line or ("arsenal-krb-probe-%d" % random.randint(10000, 99999))
+        src = "supplied-valid-user" if line else "bogus-probe"
+        sup = []; rej = []; inc = []
+        for et, nm in CAND:
+            try:
+                v = etype_verdict(send_asreq(host, port, timeout, princ, realm, [et]))
+            except Exception:
+                v = "inconclusive"
+            (sup if v == "supported" else rej if v == "rejected" else inc).append(nm)
+        print(json.dumps({"principal_source": src,
+                          "etypes_supported_str": ",".join(sup),
+                          "etypes_rejected_str": ",".join(rej),
+                          "etypes_inconclusive_str": ",".join(inc)}))
     else:
         print("{}")
 
@@ -456,6 +497,29 @@ if [[ ${#roast_hashes[@]} -gt 0 ]]; then
     [[ $rc4h -gt 0 ]] && problems+=("HIGH: ${rc4h} AS-REP hash(es) use RC4 (hashcat -m 18200, trivially crackable); harden those accounts to AES")
 fi
 
+# --- GATED: per-account etype capability oracle (--etype-probe) --------------
+# Single-etype pre-auth-LESS AS-REQ per candidate etype. An etype counts as
+# "negotiated" ONLY when the KDC issues a real AS-REP for it (etype_verdict,
+# tag-only — no enc-part decode, no roast). The result is PER-PRINCIPAL (the
+# probed account's msDS-SupportedEncryptionTypes), never realm-wide, and is
+# conclusive only for accounts that do NOT require pre-auth. Credential-free.
+etype_probe_src=""; etype_sup=""; etype_rej=""
+if [[ ${DO_ETYPE_PROBE} -eq 1 ]]; then
+    ep_princ=""; [[ ${#valid_users[@]} -gt 0 ]] && ep_princ="${valid_users[0]}"
+    ep_j="$(printf '%s\n' "$ep_princ" | krb_py etypeprobe "$REALM_UC" "$DC" "$PORT" "$TIMEOUT")"
+    etype_probe_src="$(jget "$ep_j" principal_source)"
+    etype_sup="$(jget "$ep_j" etypes_supported_str)"
+    etype_rej="$(jget "$ep_j" etypes_rejected_str)"
+    if [[ -n "$etype_sup" ]]; then
+        problems+=("INFO: account etype capability (${etype_probe_src}${ep_princ:+ ${ep_princ}}): KDC issues tickets for ${etype_sup}${etype_rej:+ | rejects ${etype_rej}} — reflects this principal's msDS-SupportedEncryptionTypes, not realm policy")
+        printf '%s' "$etype_sup" | grep -qE '(^|,)rc4-hmac(,|$)'     && problems+=("MEDIUM: KDC issues an RC4-HMAC (etype 23) ticket for this account — confirmed RC4 downgrade surface (CVE-2022-33679); clear RC4 from msDS-SupportedEncryptionTypes and require AES (CVE-2022-37966/37967 hardening)")
+        printf '%s' "$etype_sup" | grep -qE '(^|,)rc4-hmac-exp(,|$)' && problems+=("HIGH: KDC issues an export-RC4 (etype 24, 56-bit) ticket for this account — cryptographically broken; disable immediately")
+        printf '%s' "$etype_sup" | grep -qE '(^|,)des-cbc'          && problems+=("HIGH: KDC issues a single-DES (etype 1/3) ticket for this account — obsolete and trivially breakable; clear DES bits in msDS-SupportedEncryptionTypes")
+    else
+        problems+=("INFO: etype oracle inconclusive (${etype_probe_src:-no confirmed principal}) — a single-etype pre-auth-less AS-REQ confirms an etype only when the account does NOT require pre-auth (a real AS-REP is returned); pre-auth-required accounts (the AD default) return PREAUTH_REQUIRED before the KDC selects an etype. Supply -u/--user with an AS-REP-roastable (no-preauth) account for a conclusive per-account map")
+    fi
+fi
+
 # --- SPN discovery / Kerberoasting (needs credentials) -----------------------
 if [[ ${DO_SPN} -eq 1 ]]; then
     if [[ -n "$CREDS" ]] && have GetUserSPNs.py; then
@@ -492,6 +556,9 @@ if [[ ${JSON} -eq 1 ]]; then
     cs_json="null"; [[ "$clock_skew" =~ ^-?[0-9]+$ ]] && cs_json="$clock_skew"
     etypes_flat="$(printf '%s\n' "${krb_etypes[@]:-}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
     printf '"clock_skew":%s,"preauth_etypes":"%s",' "$cs_json" "$(jesc "$etypes_flat")"
+    # etype oracle fields (labels/etype-names only; principal reduced to a source label)
+    [[ ${DO_ETYPE_PROBE} -eq 1 ]] && printf '"etype_probe_principal":"%s","etype_probe_supported":"%s","etype_probe_rejected":"%s",' \
+        "$(jesc "$etype_probe_src")" "$(jesc "$etype_sup")" "$(jesc "$etype_rej")"
     printf '"valid_users":[%s],"asrep_roastable":[%s],"asrep_hashes":[%s],"asrep_hash_count":%s,"kerberoastable":[%s],"problems":[%s]}\n' \
         "$(jarr "${valid_users[@]:-}")" "$(jarr "${roastable[@]:-}")" "$(jarr "${roast_hashes[@]:-}")" "${#roast_hashes[@]}" \
         "$(jarr "${kerberoastable[@]:-}")" "$pj"
@@ -506,6 +573,7 @@ else
         etypes_disp="$(printf '%s\n' "${krb_etypes[@]}" | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd, -)"
         [[ -n "$etypes_disp" ]] && field "Pre-auth etypes" "$etypes_disp"
     fi
+    [[ ${DO_ETYPE_PROBE} -eq 1 && -n "$etype_sup" ]] && field "Etype oracle" "neg: ${etype_sup}${etype_rej:+ | rej: ${etype_rej}} (${etype_probe_src})"
     [[ ${#roast_hashes[@]} -gt 0 ]] && field "Hashes" "${#roast_hashes[@]} captured (in --json asrep_hashes[], and listed below)"
     [[ ${DO_SPN} -eq 1 ]] && field "Kerberoastable" "${#kerberoastable[@]}${kerberoastable:+ — ${kerberoastable[*]}}"
     if [[ ${#problems[@]} -eq 0 ]]; then ok "no Kerberos exposures detected for the supplied input"
