@@ -113,6 +113,40 @@ gate "snmp/snmp-audit.sh" 'GUESS=0' "snmp community guessing defaults OFF"
 gate "snmp/snmp-audit.sh" '\[\[ \$\{GUESS\} -eq 1 \]\]' "snmp-brute behind --guess"
 gate "smtp/mail-audit.sh" '\[\[ \$\{DO_RELAY\} -eq 1 \]\].*scripts=|DO_RELAY} -eq 1 \]\] &&' "smtp open-relay honors --no-relay-test"
 gate "ldap/ldap-audit.sh" 'DO_SIGNING=0' "ldap signing-bind defaults OFF"
+gate "ldap/ldap-audit.sh" '^DO_BIND=0' "ldap authenticated bind defaults OFF"
+gate "ldap/ldap-audit.sh" '\[\[ \$\{DO_BIND\} -eq 1 \]\]' "ldap credentialed-bind body guarded by the gate"
+gate "ldap/ldap-audit.sh" 'LDAP_BIND_PW="\$BIND_PW"' "ldap bind password reaches the child via env, never argv"
+gate "ldap/ldap-audit.sh" 'tls_established' "ldap simple bind sends a real password only over TLS"
+gate "ldap/ldap-audit.sh" 'connect_authed_tls' "ldap authed bind uses a dedicated cert-verifying TLS path"
+gate "ldap/ldap-audit.sh" 'SSLCertVerificationError' "ldap authed bind refuses on TLS cert-verification failure"
+gate "ldap/ldap-audit.sh" '"laps_readable"' "ldap LAPS exposure is reported as a count, not the plaintext"
+ungated "ldap/ldap-audit.sh" 'authbind[^\n]*BIND_PW' "ldap bind password never on the python child argv"
+ungated "ldap/ldap-audit.sh" 'ldapsearch[^\n]* -[wWy] ' "ldap GSSAPI never passes a password/authfile to ldapsearch"
+# offline: pin the extensibleMatch (UAC bit-test) filter tags so a silent regression to the
+# wrong ASN.1 encoding (e.g. equalityMatch [3]) is caught without a live DC
+LTMP="$(mktemp -d)"
+awk "/read -r -d '' LDAP_PY <<'PYEOF'/{f=1;next} f&&/^PYEOF\$/{f=0} f" "$ROOT/ldap/ldap-audit.sh" > "$LTMP/engine.py" 2>/dev/null
+if python3 -I - "$LTMP/engine.py" <<'PY'
+import sys
+path=sys.argv[1]
+g={}
+src=open(path).read()
+sys.argv=['engine']                        # make main() IndexError-and-abort, not run a probe
+try: exec(src, g)
+except SystemExit: pass
+b=g["band"]("userAccountControl",0x80000)
+ok=(b[0]==0xA9 and b[2]==0x81 and b"1.2.840.113556.1.4.803" in b
+    and b"userAccountControl" in b and b"524288" in b
+    and b"\x82" in b and b"\x83" in b)
+sys.exit(0 if ok else 1)
+PY
+then pass "ldap band() extensibleMatch uses [9]/[1]/[2]/[3] tags (not equalityMatch)"; else fail "ldap band() UAC-bit filter encoding regressed"; fi
+rm -rf "$LTMP"
+if bash "$ROOT/ldap/ldap-audit.sh" --bind-dn 'CN=x,DC=y' --bind-pw 'p' 192.0.2.1 192.0.2.2 >/dev/null 2>&1; then
+    fail "ldap credentialed bind single-target guard (accepted 2 hosts)"
+else
+    rc=$?; [[ $rc -eq 2 ]] && pass "ldap credentialed bind refuses >1 target (exit 2)" || fail "ldap multi-target bind exit $rc (want 2)"
+fi
 ungated "db/db-audit.sh" 'mysql\|mariadb\) base="mysql-info,mysql-empty-password' "db blank-password login NOT in default set"
 gate "db/db-audit.sh" 'ALLOW_DESTRUCTIVE -eq 1' "db writes behind --unsafe"
 gate "appsec/webscan-heavy.sh" 'if DO_ACTIVE:' "webscan injection indicators behind --active"
