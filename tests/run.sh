@@ -350,6 +350,101 @@ else
     rc=$?; [[ $rc -eq 2 ]] && pass "snmp --enumerate refuses >1 target (exit 2)" || fail "snmp --enumerate multi-target exit $rc (want 2)"
 fi
 
+# ---- Phase-3 adversarial-review fix regressions ----------------------------
+sect "Phase-3 review-fix regressions"
+# db HIGH: the authed HTTP engines must NOT carry the Basic credential across a cross-origin
+# redirect (same class as http Hole-1); and the sentinel must never reach output on a REACHABLE run.
+DXO="$(mktemp -d)"; DPA=$((PORT+60)); DPB=$((PORT+61))
+python3 - "$DPA" "$DPB" "$DXO/a" "$DXO/b" <<'PY' &
+import sys, http.server, threading, time
+pa, pb, capa, capb = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+class A(http.server.BaseHTTPRequestHandler):   # the target the operator points at
+    def do_GET(self):
+        open(capa,"a").write("auth=%s\n"%self.headers.get("Authorization",""))
+        self.send_response(302); self.send_header("Location","http://127.0.0.1:%d/v2/keys"%pb); self.end_headers()
+    def log_message(self,*a): pass
+class B(http.server.BaseHTTPRequestHandler):   # a DIFFERENT origin (stand-in attacker)
+    def do_GET(self):
+        open(capb,"a").write("auth=%s\n"%self.headers.get("Authorization",""))
+        self.send_response(200); self.send_header("Content-Type","application/json"); self.end_headers(); self.wfile.write(b'{"action":"get","node":{}}')
+    def log_message(self,*a): pass
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pa),A).serve_forever, daemon=True).start()
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",pb),B).serve_forever, daemon=True).start()
+time.sleep(25)
+PY
+DXOPID=$!
+for _ in $(seq 1 25); do curl -s -o /dev/null "http://127.0.0.1:$DPA/" 2>/dev/null && break; sleep 0.2; done
+dout="$(DBAUDIT_PASS='DBLEAKPASS' bash "$ROOT/db/db-audit.sh" --json --no-nmap -t 3 --breadth --user svc --type etcd "127.0.0.1:$DPA" 2>&1)"
+if grep -q 'Basic ' "$DXO/b" 2>/dev/null; then
+    fail "db authed credential LEAKED across a cross-origin redirect (inv-7 regression)"
+else
+    pass "db authed credential withheld across a cross-origin redirect (nothing off-origin)"
+fi
+grep -q 'Basic ' "$DXO/a" 2>/dev/null && pass "db authed credential WAS attached same-origin (mechanism works)" || fail "db authed credential not attached even same-origin (mechanism broken)"
+printf '%s' "$dout" | grep -q 'DBLEAKPASS' && fail "db sentinel password LEAKED to stdout/stderr" || pass "db sentinel password absent from stdout+stderr on a REACHABLE authed run"
+kill "$DXOPID" 2>/dev/null; rm -rf "$DXO"
+# webscan-heavy HIGH: the authed crawl must never fetch a logout / GET-mutation URL (DANGER_RE)
+DNG="$(mktemp -d)"; DNP=$((PORT+52))
+python3 - "$DNP" "$DNG/log" <<'PY' &
+import sys, http.server, threading, time
+port, cap = int(sys.argv[1]), sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        open(cap,"a").write(self.path+"\n")
+        self.send_response(200); self.send_header("Content-Type","text/html"); self.end_headers()
+        self.wfile.write(b'<html><body><a href="/logout">out</a> <a href="/account?action=delete&id=5">del</a> <a href="/about">ok</a></body></html>')
+    def log_message(self,*a): pass
+threading.Thread(target=http.server.HTTPServer(("127.0.0.1",port),H).serve_forever, daemon=True).start()
+time.sleep(25)
+PY
+DNGPID=$!
+for _ in $(seq 1 25); do curl -s -o /dev/null "http://127.0.0.1:$DNP/" 2>/dev/null && break; sleep 0.2; done
+bash "$ROOT/appsec/webscan-heavy.sh" --json --no-brute --cookie 'session=DNGSESS' "http://127.0.0.1:$DNP/" >/dev/null 2>&1
+if grep -qE '/logout|action=delete' "$DNG/log" 2>/dev/null; then
+    fail "webscan-heavy fetched a logout/state-changing URL with the session (DANGER_RE regression)"
+else
+    pass "webscan-heavy never requested /logout or ?action=delete on the authed crawl (DANGER_RE honoured)"
+fi
+grep -q '/about' "$DNG/log" 2>/dev/null && pass "webscan-heavy still crawled the safe same-origin link (mechanism works)" || fail "webscan-heavy did not crawl the safe link"
+kill "$DNGPID" 2>/dev/null; rm -rf "$DNG"
+# static guards for the remaining fixes (each would pass only against the FIXED form)
+gate "appsec/webscan-heavy.sh" 'p.scheme==base.scheme and p.netloc' "webscan-heavy same_origin compares scheme (no https->http downgrade leak)"
+gate "appsec/webscan-heavy.sh" 'not DANGER_RE.search\(link\)' "webscan-heavy crawl enqueue skips DANGER_RE URLs"
+gate "appsec/webscan-heavy.sh" 'same_origin\(u\) and not DANGER_RE.search\(u\)' "webscan-heavy --active probes stay same-origin + skip danger URLs"
+gate "appsec/webscan-heavy.sh" 'PRESENCE only' "webscan-heavy status-only vuln-probes down-ranked (no KEV/critical off a bare 200)"
+gate "appsec/webscan-heavy.sh" 'k not in \("COOKIE","HEADER"\)' "webscan-heavy scrubs the session from the nuclei child env"
+gate "db/db-audit.sh" 'is_etcd' "db etcd /v2/keys needs positive etcd shape before CRITICAL (no bare-200 false-positive)"
+gate "db/db-audit.sh" 'never auto-follow redirects while a credential' "db authed http_get_full walks redirects by hand (no urllib auto-follow)"
+gate "http/http-audit.sh" 'shell-safe product/version tokens' "http --cve handoff only emits shell-safe tokens (no paste-injection)"
+sv="$(python3 "$ROOT/lib/severity.py" 'CORS: reflects arbitrary Origin AND allows credentials (cross-origin data theft)' 2>/dev/null)"
+case "$sv" in high*) pass "severity.py ranks credentialed CORS reflection high (not info/0.0)";; *) fail "severity.py CORS mapping wrong: got '$sv'";; esac
+
+# ---- kali-arsenal installer (v5 discipline menu) ---------------------------
+sect "kali-arsenal installer (v5)"
+KA="$ROOT/installers/kali-arsenal.sh"
+if bash -n "$KA" 2>/dev/null; then pass "kali-arsenal parses (bash -n)"; else fail "kali-arsenal bash -n"; fi
+gate "installers/kali-arsenal.sh" '^CATEGORY_MODE=0' "kali-arsenal category filter defaults OFF (full install unless a discipline is chosen)"
+gate "installers/kali-arsenal.sh" '^cat_skip\(\)' "kali-arsenal has the category-filter helper"
+gate "installers/kali-arsenal.sh" 'FOR AUTHORIZED / LAB / CTF USE ONLY' "kali-arsenal keeps the authorized-use banner"
+# --dry-run must change nothing (no sudo / no mkdir outside a preview line)
+gate "installers/kali-arsenal.sh" 'would prepare' "kali-arsenal setup_dirs is dry-run aware (preview only, no side effects)"
+# functional dry-run (HOME contained so staging can never touch a real home; dry-run means no sudo)
+KAHOME="$(mktemp -d 2>/dev/null || echo "${TMPDIR:-/tmp}/kahome.$$")"; mkdir -p "$KAHOME"
+appsec_apt="$(HOME="$KAHOME" bash "$KA" --category appsec --dry-run 2>/dev/null | grep -E 'would apt-get install')"
+infra_apt="$(HOME="$KAHOME"  bash "$KA" --category infra  --dry-run 2>/dev/null | grep -E 'would apt-get install')"
+if printf '%s' "$appsec_apt" | grep -qw nikto && ! printf '%s' "$appsec_apt" | grep -qw smbclient; then
+    pass "kali-arsenal --category appsec installs web tools (nikto), not AD tools (smbclient)"
+else fail "kali-arsenal appsec category filter wrong"; fi
+printf '%s' "$infra_apt" | grep -qw smbclient && pass "kali-arsenal --category infra installs infra/AD tools (smbclient)" || fail "kali-arsenal infra filter missing smbclient"
+printf '%s' "$appsec_apt" | grep -qw curl && pass "kali-arsenal essential build-deps install regardless of discipline (curl)" || fail "kali-arsenal always-on deps missing"
+ev="$(HOME="$KAHOME" bash "$KA" --category everything --dry-run 2>/dev/null | grep -oE 'would apt-get install \([0-9]+\)')"
+al="$(HOME="$KAHOME" bash "$KA" --all              --dry-run 2>/dev/null | grep -oE 'would apt-get install \([0-9]+\)')"
+[[ -n "$ev" && "$ev" == "$al" ]] && pass "kali-arsenal --category everything == --all ($ev)" || fail "kali-arsenal everything != all ($ev vs $al)"
+if HOME="$KAHOME" bash "$KA" --category bogus --dry-run >/dev/null 2>&1; then fail "kali-arsenal accepted an unknown discipline"; else rc=$?; [[ $rc -eq 2 ]] && pass "kali-arsenal unknown discipline exits 2" || fail "kali-arsenal bad-discipline exit $rc (want 2)"; fi
+sel="$(printf '1\n' | HOME="$KAHOME" bash "$KA" --menu --dry-run 2>/dev/null)"
+printf '%s' "$sel" | grep -q 'selected: appsec' && pass "kali-arsenal --menu text fallback maps numbers -> disciplines" || fail "kali-arsenal menu text fallback"
+rm -rf "$KAHOME"
+
 # ---- summary ---------------------------------------------------------------
 printf '\n%s%d passed%s, %s%d failed%s\n' "$G" "$PASS" "$Z" "$([[ $FAIL -gt 0 ]] && echo "$R")" "$FAIL" "$Z"
 [[ $FAIL -eq 0 ]]

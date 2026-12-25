@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# kali-arsenal.sh (v4) — offensive / red-team tooling installer + transfer staging
+# kali-arsenal.sh (v5) — offensive / red-team tooling installer + transfer staging
 # =============================================================================
 #   FOR AUTHORIZED / LAB / CTF USE ONLY. You must have explicit written
 #   permission to test any system you point these tools at.
@@ -11,6 +11,13 @@
 #     ~/tools/{linux,windows,pivot}
 #                           Portable binaries you TRANSFER to targets.
 #
+#   v5 changes:
+#     * Interactive DISCIPLINE MENU for a fresh Kali/Debian/Ubuntu/Parrot box:
+#       run with no args on a terminal (or `--menu`) and pick AppSec /
+#       Infrastructure / Red-team / C2 — installs just that discipline's tools.
+#       whiptail TUI when available, portable numbered text menu otherwise.
+#     * `--category appsec,infra,...` for the same selection non-interactively.
+#       Essential build/runtime deps always install; selecting all = --all.
 #   v4 changes:
 #     * apt-first C2 (sliver / powershell-empire / starkiller) with automatic
 #       fallback to prebuilt binaries / git when a package is absent.
@@ -23,6 +30,8 @@
 #   data-driven catalogs (method|source|asset|out|member); idempotent.
 #
 #   Quick start:
+#     ./kali-arsenal.sh                     # interactive discipline menu
+#     ./kali-arsenal.sh --category appsec   # just web/API app-testing tools
 #     ./kali-arsenal.sh --all               # core + C2 + transfer
 #     ./kali-arsenal.sh --core              # box tooling (apt+pipx+go+git), no C2
 #     ./kali-arsenal.sh --c2                # C2 frameworks
@@ -400,6 +409,60 @@ TRANSFER_PIVOT=(
     "versioned|go-gost/gost|gost_{V}_linux_amd64.tar.gz|gost-linux-amd64|gost"
 )
 
+# ============================================================ CATEGORIES =======
+# Discipline menu (v5): map each catalog entry to a DISCIPLINE so a fresh-install
+# user can pick "AppSec / Infrastructure / Red-team / C2" instead of install methods.
+# Names here are the CANONICAL name each install loop sees (apt pkg, pipx bin, go
+# bin, cargo bin, release spec_name, git repo name). A tool may sit in >1 category.
+# Selecting all three method-categories (+C2) is equivalent to --all.
+CATEGORY_MODE=0            # 0 = install the whole method arrays (profiles/--all/method flags)
+CAT_SELECTED_NAMES=""      # union of the chosen categories' canonical names (when CATEGORY_MODE=1)
+
+# essential build/runtime deps — installed with --apt regardless of the chosen category
+CAT_ALWAYS="golang-go pipx jq git curl wget unzip p7zip-full ripgrep xxd net-tools tmux python3-venv gcc clang libclang-dev libgssapi-krb5-2 libkrb5-dev libsasl2-modules-gssapi-mit musl-tools mingw-w64"
+
+# [AppSec] web- & API-application testing
+CAT_APPSEC="nmap whatweb wafw00f sslscan nikto wpscan sqlmap ffuf feroxbuster gobuster wfuzz dirb dirsearch joomscan seclists wordlists theharvester \
+commix xsstrike xsrfprobe arjun droopescan cmsmap s3scanner git-dumper knockpy sublist3r altdns nth updog autorecon \
+nuclei subfinder httpx katana dnsx gau waybackurls qsreplace assetfinder subjs hakrawler meg dalfox gowitness gitleaks trufflehog httprobe subjack \
+aquatone osmedeus \
+LinkFinder CMSeeK Drupwn SubDomainizer SubOver Sudomy GCPBucketBrute CloudFail XXEinjector SSRFmap PayloadsAllTheThings DumpsterDiver"
+
+# [Infrastructure] network / service / Active-Directory VAPT (enumerate + crack)
+CAT_INFRA="nmap masscan rustscan dnsutils dnsenum dnsrecon fierce massdns nbtscan onesixtyone snmp sslscan theharvester p0f \
+smbclient smbmap enum4linux-ng ldap-utils krb5-user evil-winrm responder impacket-scripts smtp-user-enum swaks neo4j bloodhound \
+hydra john hashcat hashid cewl crunch medusa patator chntpw \
+nxc certipy bloodyAD coercer mitm6 ldapdomaindump bloodhound-python pypykatz lsassy donpapi adidnsdump ldeep certsync trevorspray roadrecon \
+kerbrute amass naabu dnsx asnmap tlsx uncover cvemap interactsh-client rusthound-ce"
+
+# [Red team] post-exploitation, lateral movement, pivoting, AD offense, transfer binaries
+CAT_REDTEAM="freerdp2-x11 remmina rdesktop rlwrap proxychains4 socat sshuttle iodine dnscat2 ligolo-mp gophish metasploit-framework exploitdb docker.io docker-compose \
+pwncat-cs \
+bloodyAD-src targetedKerberoast krbrelayx pywhisker aced Powermad pyGPOAbuse PetitPotam DFSCoerce Shadowcoerce KrbRelayUp nishang PowerSploit windapsearch LaZagne Inveigh nanodump evilginx PEASS-ng SharpCollection DPAT"
+# [C2] handled by install_c2 (sliver/empire/havoc/villain/mythic) + BloodHound CE
+
+cat_skip() {   # $1 = canonical name; return 0 (skip) when category mode is on and the name is NOT selected
+    [[ ${CATEGORY_MODE} -eq 1 ]] || return 1          # no category filter -> never skip
+    local n="$1"
+    [[ " ${CAT_ALWAYS} " == *" ${n} "* ]] && return 1 # essential deps always install
+    [[ " ${CAT_SELECTED_NAMES} " == *" ${n} "* ]] && return 1
+    return 0
+}
+
+select_category() {   # set the DO_* method flags + accumulate the category's canonical names
+    case "$1" in
+        appsec)   CATEGORY_MODE=1; DO_APT=1; DO_PIPX=1; DO_GO=1; DO_GIT=1;                                CAT_SELECTED_NAMES+=" ${CAT_APPSEC}" ;;
+        infra)    CATEGORY_MODE=1; DO_APT=1; DO_PIPX=1; DO_GO=1; DO_RUST=1; DO_GIT=1; DO_BHCE=1;          CAT_SELECTED_NAMES+=" ${CAT_INFRA}" ;;
+        redteam)  CATEGORY_MODE=1; DO_APT=1; DO_PIPX=1; DO_GO=1; DO_GIT=1; DO_LINUX=1; DO_WIN=1; DO_PIVOT=1; CAT_SELECTED_NAMES+=" ${CAT_REDTEAM}" ;;
+        c2)       DO_C2=1; DO_BHCE=1 ;;
+        transfer) DO_LINUX=1; DO_WIN=1; DO_PIVOT=1 ;;
+        metapackage) DO_META=1 ;;
+        configure)   DO_CONFIGURE=1 ;;
+        everything|all) CATEGORY_MODE=0; DO_APT=1; DO_PIPX=1; DO_GO=1; DO_RUST=1; DO_GIT=1; DO_C2=1; DO_BHCE=1; DO_LINUX=1; DO_WIN=1; DO_PIVOT=1 ;;
+        *) err "unknown category '$1' (appsec|infra|redteam|c2|transfer|metapackage|configure|everything)"; return 2 ;;
+    esac
+}
+
 # ================================================================ stage() ======
 spec_name() {
     local method src asset out
@@ -488,6 +551,9 @@ stage_group() {
 
 # ============================================================== installers =====
 setup_dirs() {
+    if [[ "${DRY_RUN}" -eq 1 ]]; then
+        info "would prepare ${OPT_DIR} and ${TRANSFER_DIR}/{linux,windows,pivot}"; return
+    fi
     info "Preparing ${OPT_DIR} and ${TRANSFER_DIR}"
     ${SUDO} mkdir -p "${OPT_DIR}"
     ${SUDO} chown "${REAL_USER}":"${REAL_USER}" "${OPT_DIR}" 2>/dev/null || true
@@ -534,6 +600,7 @@ install_rust() {
     local entry crate bin flag
     for entry in "${CARGO_TOOLS[@]}"; do
         crate="${entry%%|*}"; bin="${entry##*|}"
+        cat_skip "${bin}" && continue
         local cargo_bin_path="${REAL_HOME}/.cargo/bin/${bin}"
         if [[ -x "${cargo_bin_path}" ]] && [[ "${FORCE}" -ne 1 ]]; then
             skip "${crate} (${bin})"; ((SKIPPED++)); continue
@@ -673,6 +740,7 @@ apt_fallbacks() {
     # release-binary fallbacks for packages Kali may not ship
     local t
     for t in "${APT_FALLBACK_CHECK[@]}"; do
+        cat_skip "${t}" && continue
         have "${t}" && continue
         case "${t}" in
             rustscan)
@@ -719,8 +787,11 @@ apt_fallbacks() {
 install_apt() {
     section "APT packages (${#APT_PKGS[@]})"
     if [[ "${DRY_RUN}" -eq 1 ]]; then
-        info "would apt-get install: ${APT_PKGS[*]}"
-        info "would run release fallbacks for: ${APT_FALLBACK_CHECK[*]}"
+        local _p _list=() _fb=()
+        for _p in "${APT_PKGS[@]}";          do cat_skip "${_p}" || _list+=("${_p}"); done
+        for _p in "${APT_FALLBACK_CHECK[@]}"; do cat_skip "${_p}" || _fb+=("${_p}"); done
+        info "would apt-get install (${#_list[@]}): ${_list[*]:-<none>}"
+        (( ${#_fb[@]} )) && info "would run release fallbacks for: ${_fb[*]}"
         return
     fi
     if ! apt_prepare; then
@@ -731,6 +802,7 @@ install_apt() {
     fi
     local p attempted=0 failed_here=0
     for p in "${APT_PKGS[@]}"; do
+        cat_skip "${p}" && continue
         if dpkg -s "${p}" >/dev/null 2>&1; then skip "${p}"; ((SKIPPED++)); continue; fi
         ((attempted++))
         if apt_install "${p}"; then ok "${p}"; ((INSTALLED++))
@@ -759,6 +831,7 @@ install_pipx() {
     local entry spec bin flag
     for entry in "${PIPX_PKGS[@]}"; do
         spec="${entry%%::*}"; bin="${entry##*::}"
+        cat_skip "${bin}" && continue
         if run_as_user "command -v ${bin}" >/dev/null 2>&1 && [[ "${FORCE}" -ne 1 ]]; then
             skip "${spec} (${bin})"; ((SKIPPED++)); continue
         fi
@@ -791,6 +864,7 @@ install_go() {
     local entry bin module
     for entry in "${GO_TOOLS[@]}"; do
         bin="${entry%%|*}"; module="${entry##*|}"
+        cat_skip "${bin}" && continue
         if { [[ -x "${GO_BIN}/${bin}" || -x "/usr/local/bin/${bin}" ]]; } && [[ "${FORCE}" -ne 1 ]]; then
             skip "${bin}"; ((SKIPPED++)); continue
         fi
@@ -821,12 +895,14 @@ install_git() {
     local entry url name
     for entry in "${GIT_REPOS[@]}"; do
         url="${entry%%|*}"; name="${entry##*|}"
+        cat_skip "${name}" && continue
         clone_repo "${url}" "${OPT_DIR}/${name}"
     done
     # emit manual build notes for repos that need compilation
     local note_entry tool note
     for note_entry in "${BUILD_GIT_NOTES[@]}"; do
         tool="${note_entry%%|*}"; note="${note_entry##*|}"
+        cat_skip "${tool}" && continue
         note_manual "${tool}: ${note}"
     done
 }
@@ -836,6 +912,7 @@ install_release_bins() {
     local spec name bindir
     for spec in "${RELEASE_BINS[@]}"; do
         name="$(spec_name "${spec}")"
+        cat_skip "${name}" && continue
         bindir="${OPT_DIR}/${name}"
         mkdir -p "${bindir}"
         stage "${bindir}" "${spec}"
@@ -1154,13 +1231,79 @@ summary() {
     [[ -n "${LOG_FILE}" ]] && info "Log: ${LOG_FILE}"
 }
 
+# ================================================================== menu ========
+# Discipline menu — what a fresh-install user sees. token|label|description
+MENU_ITEMS=(
+    "appsec|AppSec|Web & API testing: scanners, fuzzers, CMS, JS, secrets"
+    "infra|Infrastructure|Network / service / Active-Directory VAPT (enum + crack)"
+    "redteam|Red teaming|Post-ex, lateral movement, pivoting, AD offense, transfer bins"
+    "c2|C2 frameworks|Sliver, Empire, Havoc, Villain, Mythic + BloodHound CE"
+    "transfer|Transfer binaries|~/tools/{linux,windows,pivot} payloads only"
+    "metapackage|kali-linux-large|Kali's large metapackage (big download)"
+    "configure|Post-install config|msfdb init, nuclei templates, rockyou, docker group"
+    "everything|Everything|All of the above (= --all)"
+)
+
+run_menu() {
+    local tokens=() it key title desc
+    if have whiptail && [[ -t 0 && -t 1 ]]; then
+        local wargs=()
+        for it in "${MENU_ITEMS[@]}"; do
+            IFS='|' read -r key title desc <<<"${it}"
+            wargs+=("${key}" "${title} — ${desc}" OFF)
+        done
+        local sel
+        sel="$(whiptail --title "kali-arsenal v5 — select disciplines to install" \
+                --separate-output \
+                --checklist $'Space toggles, Tab to <Ok>, Enter confirms.\nAuthorized / lab / CTF use only.' \
+                22 92 "${#MENU_ITEMS[@]}" "${wargs[@]}" 3>&1 1>&2 2>&3)" \
+            || { info "menu cancelled"; exit 0; }
+        local line
+        while IFS= read -r line; do [[ -n "${line}" ]] && tokens+=("${line}"); done <<<"${sel}"
+    else
+        # portable numbered text menu (no whiptail, or non-interactive stdin)
+        printf '\n%skali-arsenal v5%s — select disciplines %s(authorized / lab / CTF only)%s\n\n' \
+            "${C_BOLD}" "${C_RST}" "${C_DIM}" "${C_RST}"
+        local i=1
+        for it in "${MENU_ITEMS[@]}"; do
+            IFS='|' read -r key title desc <<<"${it}"
+            printf '  %s%2d%s) %s%-18s%s %s\n' "${C_C}" "${i}" "${C_RST}" "${C_BOLD}" "${title}" "${C_RST}" "${desc}"
+            ((i++))
+        done
+        printf '\nEnter numbers separated by spaces (e.g. "1 2 4"), or q to quit: '
+        local line n; read -r line || { echo; info "no selection — exiting"; exit 0; }
+        [[ -z "${line// }" || "${line}" =~ ^[Qq]$ ]] && { info "nothing selected"; exit 0; }
+        for n in ${line}; do
+            [[ "${n}" =~ ^[0-9]+$ ]] && (( n >= 1 && n <= ${#MENU_ITEMS[@]} )) \
+                && tokens+=("${MENU_ITEMS[$((n-1))]%%|*}") \
+                || warn "ignoring invalid choice '${n}'"
+        done
+    fi
+    [[ ${#tokens[@]} -eq 0 ]] && { info "nothing selected — exiting"; exit 0; }
+    local t
+    for t in "${tokens[@]}"; do select_category "${t}" || exit 2; done
+    info "selected: ${tokens[*]}"
+}
+
 # ================================================================= usage ========
 usage() {
     cat <<EOF
-${C_BOLD}${SCRIPT_NAME} v4${C_RST} — offensive / red-team installer + transfer staging (Kali)
+${C_BOLD}${SCRIPT_NAME} v5${C_RST} — offensive / red-team installer + transfer staging (Kali/Debian/Ubuntu/Parrot)
 ${C_DIM}Authorized / lab / CTF use only.${C_RST}
 
-Usage: ${SCRIPT_NAME} [targets | --profile <name>] [options]
+Usage: ${SCRIPT_NAME} [disciplines | targets | --profile <name>] [options]
+       ${SCRIPT_NAME}                 # no args on a terminal -> interactive menu
+
+Discipline menu (fresh-install friendly):
+  --menu            interactive checklist (whiptail, or a numbered text menu)
+  --category <csv>  non-interactive, e.g. --category appsec,infra
+     appsec      Web & API testing: scanners, fuzzers, CMS, JS, secrets
+     infra       Network / service / Active-Directory VAPT (enum + crack)
+     redteam     Post-ex, lateral movement, pivoting, AD offense, transfer bins
+     c2          Sliver / Empire / Havoc / Villain / Mythic + BloodHound CE
+     transfer    ~/tools/{linux,windows,pivot} payloads only
+     everything  all disciplines (= --all)
+  (essential build/runtime deps always install; selecting all = --all)
 
 Engagement profiles:
   --profile recon   External recon (apt + pipx + go)
@@ -1186,8 +1329,10 @@ Options:
   --health        verify installed tools and staged transfer binaries
 
 Examples:
+  ${SCRIPT_NAME}                             # interactive discipline menu
+  ${SCRIPT_NAME} --category appsec           # just web/API app-testing tools
+  ${SCRIPT_NAME} --category infra,redteam --dry-run  # preview a selection
   ${SCRIPT_NAME} --profile ad --configure    # full AD engagement
-  ${SCRIPT_NAME} --profile recon --dry-run   # preview recon tools
   ${SCRIPT_NAME} --go --update               # refresh Go tools
   ${SCRIPT_NAME} --check-urls                # pre-flight URL check
 
@@ -1200,9 +1345,17 @@ EOF
 DO_APT=0; DO_PIPX=0; DO_GO=0; DO_RUST=0; DO_GIT=0; DO_C2=0; DO_BHCE=0
 DO_LINUX=0; DO_WIN=0; DO_PIVOT=0; DO_META=0; DO_CONFIGURE=0
 ACTION="run"
-[[ $# -eq 0 ]] && { usage; exit 0; }
+if [[ $# -eq 0 ]]; then
+    if [[ -t 0 && -t 1 ]]; then ACTION="menu"       # bare run on a terminal -> interactive menu
+    else usage; exit 0; fi                           # piped / no TTY -> show usage
+fi
+_cats=(); _c=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --menu)       ACTION="menu" ;;
+        --category)   shift; [[ -z "${1:-}" ]] && { err "--category needs a name (appsec,infra,redteam,c2,transfer,metapackage,configure,everything)"; exit 2; }
+                      IFS=',' read -r -a _cats <<<"$1"
+                      for _c in "${_cats[@]}"; do select_category "${_c}" || exit 2; done ;;
         --all)        DO_APT=1; DO_PIPX=1; DO_GO=1; DO_RUST=1; DO_GIT=1; DO_C2=1; DO_BHCE=1; DO_LINUX=1; DO_WIN=1; DO_PIVOT=1 ;;
         --core)       DO_APT=1; DO_PIPX=1; DO_GO=1; DO_RUST=1; DO_GIT=1 ;;
         --c2)         DO_C2=1; DO_BHCE=1 ;;
@@ -1232,6 +1385,9 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+# resolve an interactive menu selection into DO_* flags, then proceed as a normal run
+if [[ "${ACTION}" == "menu" ]]; then run_menu; ACTION="run"; fi
+
 # ================================================================== main ========
 if [[ "${DRY_RUN}" -ne 1 && "${ACTION}" == "run" ]]; then
     if ${SUDO} mkdir -p "${LOG_DIR}" 2>/dev/null && ${SUDO} chown "${REAL_USER}":"${REAL_USER}" "${LOG_DIR}" 2>/dev/null; then
@@ -1241,7 +1397,7 @@ if [[ "${DRY_RUN}" -ne 1 && "${ACTION}" == "run" ]]; then
     fi
 fi
 
-printf '%s%s v4%s  %s(authorized / lab / CTF use only)%s\n' "${C_BOLD}" "${SCRIPT_NAME}" "${C_RST}" "${C_DIM}" "${C_RST}"
+printf '%s%s v5%s  %s(authorized / lab / CTF use only)%s\n' "${C_BOLD}" "${SCRIPT_NAME}" "${C_RST}" "${C_DIM}" "${C_RST}"
 info "user=${REAL_USER}  home=${REAL_HOME}"
 
 case "${ACTION}" in
