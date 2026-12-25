@@ -22,12 +22,25 @@
 #
 #   Requires: python3 (universal). Optional: nmap (preferred default backend).
 #
+#   Credentialed READ-ONLY posture (opt-in; default OFF; single-target only):
+#     --bind-dn DN           simple-bind identity (TLS-only; a real password is never
+#                            sent over cleartext, and the DC cert is VERIFIED by default)
+#     --bind-pw-env VAR      read the bind password from env VAR (argv-free; recommended)
+#     --bind-pw PW           bind password on argv (least safe; prompts if DN given w/o pw)
+#     --ccache FILE          GSSAPI/Kerberos bind via a ticket cache (needs ldapsearch)
+#     --cacert FILE          CA bundle to verify the DC's LDAPS/StartTLS certificate
+#     --insecure-bind        skip TLS cert verification for the bind (sends the password
+#                            to an UNAUTHENTICATED endpoint — avoid; for lab/self-signed)
+#     --no-deep-enum         opt out of the default-on anonymous rootDSE control enum
+#
 #   Quick start:
 #     ./ldap-audit.sh dc01.corp.local                 # LDAP on 389 (+636 probe)
 #     ./ldap-audit.sh 10.0.0.5:389
 #     ./ldap-audit.sh -f dcs.txt
 #     ./ldap-audit.sh --json dc01.corp.local
 #     ./ldap-audit.sh --signing dc01.corp.local       # opt-in: bogus-cred bind to test signing
+#     BP=... ./ldap-audit.sh --bind-dn 'CN=svc,DC=corp,DC=local' --bind-pw-env BP dc01.corp.local
+#     ./ldap-audit.sh --ccache /tmp/krb5cc_1000 dc01.corp.local   # GSSAPI (no password)
 #
 set -uo pipefail
 
@@ -39,6 +52,15 @@ DO_SIGNING=0        # opt-in only (--signing): the probe sends an active bogus b
 DO_ENUM=1
 DO_CLDAP=1          # CLDAP NetLogon ping (one unauth UDP datagram); --no-cldap to skip
 PREFER_NMAP=1
+DO_BIND=0           # opt-in only (--bind-dn/--bind-pw(-env)/--ccache): credentialed READ-ONLY bind
+BIND_DN=""          # simple-bind identity DN (not a secret)
+BIND_PW=""          # simple-bind password (env/prompt/argv) — never reaches a child argv
+BIND_PW_ENV=""      # name of an env var holding the password (argv-free, recommended)
+CCACHE=""           # GSSAPI/Kerberos ticket cache file (no password)
+INSECURE_BIND=0     # --insecure-bind: skip TLS cert verification for the credentialed bind
+CACERT=""           # --cacert FILE: CA bundle to verify the DC's LDAPS/StartTLS cert
+DO_DEEP_ENUM=1      # default-ON anonymous rootDSE attr extension; --no-deep-enum opts out
+AUTH_MODE="anonymous"
 TARGETS=()
 EXIT_CODE=0
 
@@ -57,7 +79,7 @@ section() { printf '\n%s%s== %s ==%s\n' "${C_BOLD}" "${C_C}" "$*" "${C_RST}"; }
 have()    { command -v "$1" >/dev/null 2>&1; }
 jesc()    { local s="${1//$'\r'/}"; s="${s//$'\t'/ }"; s="${s//$'\n'/ }"; s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="$(printf '%s' "$s" | tr -d '\000-\010\013\014\016-\037\177')"; printf '%s' "$s"; }
 
-usage() { sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,42p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -68,6 +90,13 @@ while [[ $# -gt 0 ]]; do
         -p|--port)      PORT_DEFAULT="${2:?}"; shift 2 ;;
         -t|--timeout)   TIMEOUT="${2:?}"; shift 2 ;;
         --signing)      DO_SIGNING=1; shift ;;
+        --bind-dn)      BIND_DN="${2:?}"; DO_BIND=1; shift 2 ;;
+        --bind-pw)      BIND_PW="${2:?}"; DO_BIND=1; shift 2 ;;
+        --bind-pw-env)  BIND_PW_ENV="${2:?}"; DO_BIND=1; shift 2 ;;
+        --ccache)       CCACHE="${2:?}"; DO_BIND=1; shift 2 ;;
+        --insecure-bind) INSECURE_BIND=1; shift ;;
+        --cacert)       CACERT="${2:?}"; shift 2 ;;
+        --no-deep-enum) DO_DEEP_ENUM=0; shift ;;
         --no-enum)      DO_ENUM=0; shift ;;
         --no-cldap)     DO_CLDAP=0; shift ;;
         --no-nmap)      PREFER_NMAP=0; shift ;;
@@ -82,6 +111,40 @@ done
 
 have python3 || { err "python3 is required (universal LDAP backend)"; exit 2; }
 
+# --- credentialed-bind validation (opt-in; default OFF; exit 2 on any precondition) ---
+# A credentialed bind that the operator ASKED for but that cannot run must exit 2 (not 0),
+# so a clean exit is never mistaken for "authed posture assessed, nothing found".
+if [[ ${DO_BIND} -eq 1 ]]; then
+    if [[ -n "$CCACHE" && ( -n "$BIND_DN" || -n "$BIND_PW" || -n "$BIND_PW_ENV" ) ]]; then
+        err "--ccache (GSSAPI) and --bind-dn/--bind-pw* are mutually exclusive"; exit 2
+    fi
+    # Credential replay guard: a credentialed bind is SINGLE-TARGET. Binding one password to
+    # a host list replays it to every host (lockout via PDC badPwdCount aggregation; a hostile
+    # or mistyped host harvests it). Host-list orchestration is Mimir's job, not Arsenal's.
+    if [[ ${#TARGETS[@]} -ne 1 ]]; then
+        err "credentialed bind is single-target; drop -f and extra hosts (host lists are Mimir's job)"; exit 2
+    fi
+    if [[ -n "$CCACHE" ]]; then
+        AUTH_MODE="gssapi"
+        [[ -r "$CCACHE" ]] || { err "--ccache file not readable: $CCACHE"; exit 2; }
+        have ldapsearch || { err "--ccache GSSAPI bind needs ldapsearch (openldap-clients); not found — install it or use --bind-dn/--bind-pw"; exit 2; }
+    else
+        AUTH_MODE="simple"
+        [[ -n "$BIND_DN" ]] || { err "--bind-pw/--bind-pw-env given without --bind-dn"; exit 2; }
+        if [[ -n "$BIND_PW_ENV" ]]; then
+            BIND_PW="${!BIND_PW_ENV-}"
+        elif [[ -n "$BIND_PW" ]]; then
+            warn "password is now in this process's argv/history; prefer --bind-pw-env or the interactive prompt"
+        elif [[ -r /dev/tty ]]; then
+            read -rs -p "LDAP bind password: " BIND_PW </dev/tty || { echo >&2; err "could not read password from TTY"; exit 2; }
+            echo >&2
+        fi
+        # Refuse an empty-password simple bind: DN + empty pw is an UNAUTHENTICATED bind
+        # (RFC 4513 5.1.2) that many DCs accept as anonymous — it must never read as authed.
+        [[ -n "$BIND_PW" ]] || { err "bind DN given but no password available (refused; will not send an empty-password bind)"; exit 2; }
+    fi
+fi
+
 # =============================================================================
 # Embedded minimal LDAPv3 client (stdlib only). Used for the TLS/signing probes
 # that nmap cannot perform, and as the full fallback when nmap is absent.
@@ -93,7 +156,7 @@ have python3 || { err "python3 is required (universal LDAP backend)"; exit 2; }
 #   ldaps       HOST PORT TIMEOUT             TLS wrap + anon bind + rootDSE
 # =============================================================================
 read -r -d '' LDAP_PY <<'PYEOF' || true
-import sys, socket, ssl, json, random, struct
+import sys, os, time, socket, ssl, json, random, struct
 try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
 except Exception: pass
 
@@ -125,6 +188,20 @@ def bind_req(mid, dn="", pw=""):
     return SEQ(INTEGER(mid), tlv(0x60, INTEGER(3) + OCTET(dn) + auth))
 
 def present(attr):      return tlv(0x87, attr.encode())           # filter present [7]
+def equal(attr, val):                                             # equalityMatch [3]
+    v = val if isinstance(val, (bytes, bytearray)) else val.encode()
+    a = attr if isinstance(attr, (bytes, bytearray)) else attr.encode()
+    return tlv(0xA3, OCTET(a) + OCTET(v))
+def and_(*f): return tlv(0xA0, b"".join(f))                       # and [0]
+def or_(*f):  return tlv(0xA1, b"".join(f))                       # or  [1]
+def not_(f):  return tlv(0xA2, f)                                 # not [2]
+def band(attr, bitval):
+    # extensibleMatch [9] per RFC 4511 4.5.1.7:
+    #   [1] matchingRule (LDAPString OID)  [2] type  [3] matchValue  ([4] dnAttributes omitted=FALSE)
+    # matchingRule 1.2.840.113556.1.4.803 = LDAP_MATCHING_RULE_BIT_AND (UAC bit test)
+    return tlv(0xA9, tlv(0x81, b"1.2.840.113556.1.4.803")
+                     + tlv(0x82, attr.encode())
+                     + tlv(0x83, str(bitval).encode()))
 def search_req(mid, base, scope, flt, attrs, size=0):
     aseq = SEQ(*[OCTET(a) for a in attrs]) if attrs else tlv(0x30, b"")
     body = (OCTET(base) + ENUM(scope) + ENUM(0) + INTEGER(size) +
@@ -197,20 +274,64 @@ def parse_entry(opc):
     return dn.decode("latin1"), attrs
 
 ROOTDSE_ATTRS = ["namingContexts", "defaultNamingContext", "rootDomainNamingContext",
+                 "configurationNamingContext",
                  "domainFunctionality", "forestFunctionality",
                  "domainControllerFunctionality", "dnsHostName", "serverName",
                  "ldapServiceName", "supportedSASLMechanisms",
                  "supportedCapabilities", "supportedLDAPVersion"]
+# --no-deep-enum opt-out: extra attribute names appended to the SINGLE anonymous rootDSE
+# query (no new searches are issued) to surface the exposed control/extension surface.
+DEEP_ROOTDSE_ATTRS = ["supportedControl", "supportedExtension",
+                      "supportedLDAPPolicies", "schemaNamingContext"]
 
 def connect(host, port, timeout, tls=False):
     s = socket.create_connection((host, port), timeout)
     s.settimeout(timeout)
     if tls:
+        # ANONYMOUS probes only: no real credential is sent, so CERT_NONE is acceptable
+        # (we are assessing whether TLS is OFFERED, not protecting a secret).
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         s = ctx.wrap_socket(s, server_hostname=host)
     return s
+
+def connect_authed_tls(host, port, timeout, kind, insecure=False, cacert=""):
+    # TLS channel for the CREDENTIALED simple bind. Unlike connect(), this VERIFIES
+    # the peer by default (chain + hostname) so a real password is never handed to an
+    # unauthenticated/spoofed endpoint. Verification is skipped ONLY with insecure=True.
+    s = socket.create_connection((host, port), timeout); s.settimeout(timeout)
+    if kind == "starttls":
+        s.sendall(starttls_req(1)); m = recv_ldap(s)
+        if not m: raise RuntimeError("StartTLS: no response")
+        tag, opc = op_of(m)
+        if not (tag == 0x78 and result_code(opc) == 0):
+            raise RuntimeError("StartTLS refused by server")
+    if insecure:
+        ctx = ssl._create_unverified_context()
+        ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+    elif cacert:
+        ctx = ssl.create_default_context(cafile=cacert)
+    else:
+        ctx = ssl.create_default_context()      # check_hostname=True, CERT_REQUIRED
+    return ctx.wrap_socket(s, server_hostname=host)
+
+# Attributes whose VALUE is a secret (LAPS/gMSA plaintext, password hashes, security
+# descriptors). The authed path never REQUESTS these; this set is defence-in-depth so
+# that even if one is returned, parse_entry_safe drops the value and keeps only presence.
+SECRET_ATTRS = {
+    "ms-mcs-admpwd", "mslaps-password", "mslaps-encryptedpassword",
+    "msds-managedpassword", "msds-allowedtoactonbehalfofotheridentity",
+    "ntsecuritydescriptor", "unicodepwd", "dbcspwd", "supplementalcredentials",
+    "ntpwdhistory", "lmpwdhistory", "msds-key", "msds-keycredentiallink",
+}
+
+def parse_entry_safe(opc):
+    dn, attrs = parse_entry(opc)
+    for k in list(attrs.keys()):
+        if k.lower() in SECRET_ATTRS:
+            attrs[k] = ["<redacted:%d>" % len(attrs[k])]   # presence/count only, never the value
+    return dn, attrs
 
 def do_bind(sock, mid, dn="", pw=""):
     sock.sendall(bind_req(mid, dn, pw))
@@ -219,8 +340,9 @@ def do_bind(sock, mid, dn="", pw=""):
     tag, opc = op_of(msg)
     return result_code(opc) if tag == 0x61 else -1
 
-def do_rootdse(sock, mid):
-    sock.sendall(search_req(mid, "", 0, present("objectClass"), ROOTDSE_ATTRS, 0))
+def do_rootdse(sock, mid, extra_attrs=None):
+    attrs = ROOTDSE_ATTRS + (extra_attrs or [])
+    sock.sendall(search_req(mid, "", 0, present("objectClass"), attrs, 0))
     attrs = {}
     while True:
         msg = recv_ldap(sock)
@@ -315,8 +437,10 @@ def main():
     cmd, host, port, timeout = sys.argv[1], sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
     if cmd == "interrogate":
         do_enum_flag = len(sys.argv) > 5 and sys.argv[5] == "1"
+        do_deep_enum = len(sys.argv) > 6 and sys.argv[6] == "1"
         out = {"reachable": False, "anon_bind": False, "attrs": {},
-               "starttls": False, "enum_count": -1, "enum_sample": []}
+               "starttls": False, "enum_count": -1, "enum_sample": [],
+               "deep_enum": do_deep_enum}
         # StartTLS on its own connection (must precede any bind)
         try:
             s = connect(host, port, timeout)
@@ -332,7 +456,7 @@ def main():
             s = connect(host, port, timeout)
             out["reachable"] = True
             out["anon_bind"] = (do_bind(s, 1) == 0)
-            out["attrs"] = do_rootdse(s, 2)
+            out["attrs"] = do_rootdse(s, 2, DEEP_ROOTDSE_ATTRS if do_deep_enum else None)
             base = (out["attrs"].get("defaultNamingContext")
                     or out["attrs"].get("namingContexts") or [""])
             base = base[0] if base else ""
@@ -386,6 +510,108 @@ def main():
         except Exception as e:
             out["error"] = str(e)
         j(out)
+    elif cmd == "authbind":
+        # CREDENTIALED read-only posture. One simple bind over VERIFIED TLS, then a
+        # handful of bounded searches. Never sends a write PDU; never requests a secret
+        # attribute value; never prints the password.
+        base     = sys.argv[5] if len(sys.argv) > 5 else ""
+        tlskind  = sys.argv[6] if len(sys.argv) > 6 else "ldaps"   # "ldaps" | "starttls"
+        insecure = len(sys.argv) > 7 and sys.argv[7] == "1"
+        cacert   = sys.argv[8] if len(sys.argv) > 8 else ""
+        confignc = sys.argv[9] if len(sys.argv) > 9 else ""
+        dn = os.environ.get("LDAP_BIND_DN", "")
+        pw = os.environ.get("LDAP_BIND_PW", "")
+        out = {"auth_mode": "simple", "tls_established": False, "tls_verified": False,
+               "authenticated_bind": False, "bind_result": -1,
+               "machine_account_quota": None, "dsheuristics": "",
+               "unconstrained_deleg": 0, "unconstrained_sample": [],
+               "constrained_deleg": 0, "constrained_sample": [],
+               "rbcd": 0, "admincount": 0, "admincount_sample": [],
+               "laps_readable": 0, "adcs_cas": 0, "adcs_sample": [],
+               "krbtgt_age_days": None}
+        if not pw:
+            out["error"] = "empty bind password (refused)"; j(out)
+        try:
+            sock = connect_authed_tls(host, port, timeout, tlskind, insecure, cacert)
+            out["tls_established"] = True
+            out["tls_verified"] = (not insecure)
+            rc = do_bind(sock, 1, dn, pw)
+            out["bind_result"] = rc
+            if rc != 0:
+                sock.close(); j(out)                       # single bind, no retry, no spray
+            out["authenticated_bind"] = True
+            mid = [10]
+            def run_search(b, scope, flt, attrs, size):
+                mid[0] += 1
+                sock.sendall(search_req(mid[0], b, scope, flt, attrs, size))
+                es = []
+                while True:
+                    msg = recv_ldap(sock)
+                    if not msg: break
+                    tag, opc = op_of(msg)
+                    if tag == 0x64:   es.append(parse_entry_safe(opc))
+                    elif tag == 0x73: continue
+                    elif tag == 0x65: break
+                return es
+            def getv(a, name):
+                nl = name.lower()
+                for k, v in a.items():
+                    if k.lower() == nl: return v[0] if v else ""
+                return ""
+            def scalar(b, scope, flt, attr):
+                for _dn, a in run_search(b, scope, flt, [attr], 1):
+                    val = getv(a, attr)
+                    if val: return val
+                return ""
+            def count_sample(b, scope, flt, sattr, size):
+                es = run_search(b, scope, flt, [sattr], size)
+                smp = []
+                for _dn, a in es:
+                    nm = getv(a, sattr) or _dn
+                    if len(smp) < 5: smp.append(nm)
+                return len(es), smp
+            if base:
+                v = scalar(base, 0, present("objectClass"), "ms-DS-MachineAccountQuota")
+                if v.isdigit(): out["machine_account_quota"] = int(v)
+            if confignc:
+                out["dsheuristics"] = scalar(
+                    "CN=Directory Service,CN=Windows NT,CN=Services," + confignc,
+                    0, present("objectClass"), "dSHeuristics")
+            if base:
+                c, smp = count_sample(base, 2, and_(band("userAccountControl", 0x80000),
+                                                    not_(band("userAccountControl", 0x2000))),
+                                      "sAMAccountName", 50)
+                out["unconstrained_deleg"], out["unconstrained_sample"] = c, smp
+                c, smp = count_sample(base, 2, band("userAccountControl", 0x1000000),
+                                      "sAMAccountName", 50)
+                out["constrained_deleg"], out["constrained_sample"] = c, smp
+                # RBCD / LAPS: SECRET-valued attrs -> presence filter, request only cn so the
+                # descriptor / plaintext is NEVER pulled over the wire (AD applies the read ACL
+                # during filter evaluation, so a match proves readability by itself).
+                c, _s = count_sample(base, 2, present("msDS-AllowedToActOnBehalfOfOtherIdentity"),
+                                     "cn", 200)
+                out["rbcd"] = c
+                c, smp = count_sample(base, 2, equal("adminCount", "1"), "sAMAccountName", 100)
+                out["admincount"], out["admincount_sample"] = c, smp
+                c, _s = count_sample(base, 2, or_(present("ms-Mcs-AdmPwd"),
+                                                  present("msLAPS-Password"),
+                                                  present("msLAPS-EncryptedPassword")), "cn", 500)
+                out["laps_readable"] = c
+                v = scalar(base, 2, equal("sAMAccountName", "krbtgt"), "pwdLastSet")
+                if v.isdigit() and v != "0":
+                    unix = int(v) / 1e7 - 11644473600.0
+                    out["krbtgt_age_days"] = int((time.time() - unix) / 86400.0)
+            if confignc:
+                c, smp = count_sample(
+                    "CN=Enrollment Services,CN=Public Key Services,CN=Services," + confignc,
+                    1, equal("objectClass", "pKIEnrollmentService"), "cn", 50)
+                out["adcs_cas"], out["adcs_sample"] = c, smp
+            sock.close()
+        except ssl.SSLCertVerificationError as e:
+            out["error"] = "TLS certificate verification failed: " + str(e) + " (use --insecure-bind to override)"
+        except Exception as e:
+            out["error"] = str(e)
+        j(out)
     else:
         print("{}"); sys.exit(0)
 
@@ -396,6 +622,95 @@ except Exception as e:
 PYEOF
 
 pyprobe() { python3 -c "$LDAP_PY" "$@" 2>/dev/null; }
+
+# Credentialed simple bind. The password reaches the child via ENV ONLY (LDAP_BIND_PW),
+# NEVER as a positional argv token (which would be world-readable via ps / /proc).
+# args: HOST TLS_PORT BASE TLS_KIND INSECURE CACERT CONFIGNC
+pyauth() {
+    LDAP_BIND_DN="$BIND_DN" LDAP_BIND_PW="$BIND_PW" \
+        python3 -c "$LDAP_PY" authbind "$1" "$2" "$TIMEOUT" "$3" "$4" "$5" "$6" "$7" 2>/dev/null
+}
+
+# Safe LDIF value extractor (for the GSSAPI/ldapsearch path). Reads LDIF on stdin and
+# prints the UNFOLDED, base64-decoded values of attribute $1 — one per line — EXCEPT
+# secret-valued attributes, which are never decoded or emitted (only "<present>").
+# Handles CRLF and RFC 2849 line folding. Uses python3 -I (already mandatory).
+ldif_vals() { LV_WANT="$1" python3 -I -c '
+import sys, os, base64
+want = os.environ["LV_WANT"].lower()
+SECRET = {"ms-mcs-admpwd","mslaps-password","mslaps-encryptedpassword","msds-managedpassword",
+          "msds-allowedtoactonbehalfofotheridentity","ntsecuritydescriptor","unicodepwd",
+          "dbcspwd","supplementalcredentials","ntpwdhistory","lmpwdhistory"}
+raw = sys.stdin.buffer.read().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+lines = []
+for ln in raw.split(b"\n"):
+    if ln[:1] in (b" ", b"\t") and lines:
+        lines[-1] += ln[1:]
+    else:
+        lines.append(ln)
+for ln in lines:
+    if b":" not in ln:
+        continue
+    attr, _, rest = ln.partition(b":")
+    a = attr.strip().lower().decode("ascii", "replace")
+    if a != want:
+        continue
+    if a in SECRET:
+        print("<present>"); continue
+    b64 = rest[:1] == b":"
+    val = rest[1:].strip() if b64 else rest.strip()
+    try:
+        out = base64.b64decode(val).decode("utf-8", "replace") if b64 else val.decode("utf-8", "replace")
+    except Exception:
+        out = "<binary>"
+    print(out)
+' 2>/dev/null; }
+
+# GSSAPI/Kerberos credentialed read-only posture via native ldapsearch (python stdlib has
+# no SASL/GSSAPI). Emits the SAME JSON shape as pyauth so audit_target reads it uniformly.
+# Kerberos provides signing/sealing, so the plain 389 channel is integrity/confidentiality
+# protected without TLS. The password is NEVER involved (ticket cache only).
+ldapsearch_gssapi() {
+    local host="$1" port="$2" base="$3" confignc="$4"
+    local uri="ldap://${host}:${port}"
+    local maq dsh krb unc=0 con=0 rbcd=0 adm=0 laps=0 adcs=0
+    local uncs="" cons="" adms="" adcss="" kage="null"
+    _ls() { KRB5CCNAME="FILE:$CCACHE" ldapsearch -Y GSSAPI -LLL -o nettimeout="$TIMEOUT" -o ldif-wrap=no -H "$uri" "$@" 2>/dev/null; }
+    _n()  { local c; c="$(grep -c . 2>/dev/null <<<"$1")"; [[ "$1" == "" ]] && echo 0 || echo "$c"; }
+    _s5() { printf '%s\n' "$1" | head -5 | paste -sd';' - 2>/dev/null; }
+
+    maq="$(_ls -b "$base" -s base '(objectClass=*)' ms-DS-MachineAccountQuota | ldif_vals ms-DS-MachineAccountQuota | head -1)"
+    [[ -n "$confignc" ]] && dsh="$(_ls -b "CN=Directory Service,CN=Windows NT,CN=Services,$confignc" -s base '(objectClass=*)' dSHeuristics | ldif_vals dSHeuristics | head -1)"
+
+    local o
+    o="$(_ls -b "$base" '(&(userAccountControl:1.2.840.113556.1.4.803:=524288)(!(userAccountControl:1.2.840.113556.1.4.803:=8192)))' sAMAccountName | ldif_vals sAMAccountName)"
+    unc="$(_n "$o")"; uncs="$(_s5 "$o")"
+    o="$(_ls -b "$base" '(userAccountControl:1.2.840.113556.1.4.803:=16777216)' sAMAccountName | ldif_vals sAMAccountName)"
+    con="$(_n "$o")"; cons="$(_s5 "$o")"
+    # RBCD / LAPS: request only cn (presence filter), never the secret attribute value
+    o="$(_ls -b "$base" '(msDS-AllowedToActOnBehalfOfOtherIdentity=*)' cn | ldif_vals cn)"
+    rbcd="$(_n "$o")"
+    o="$(_ls -b "$base" '(adminCount=1)' sAMAccountName | ldif_vals sAMAccountName)"
+    adm="$(_n "$o")"; adms="$(_s5 "$o")"
+    o="$(_ls -b "$base" '(|(ms-Mcs-AdmPwd=*)(msLAPS-Password=*)(msLAPS-EncryptedPassword=*))' cn | ldif_vals cn)"
+    laps="$(_n "$o")"
+    if [[ -n "$confignc" ]]; then
+        o="$(_ls -b "CN=Enrollment Services,CN=Public Key Services,CN=Services,$confignc" -s one '(objectClass=pKIEnrollmentService)' cn | ldif_vals cn)"
+        adcs="$(_n "$o")"; adcss="$(_s5 "$o")"
+    fi
+    krb="$(_ls -b "$base" '(sAMAccountName=krbtgt)' pwdLastSet | ldif_vals pwdLastSet | head -1)"
+    if [[ "$krb" =~ ^[0-9]+$ && "$krb" != "0" ]]; then
+        kage="$(KRB_FT="$krb" python3 -I -c 'import os,time;print(int((time.time()-(int(os.environ["KRB_FT"])/1e7-11644473600.0))/86400.0))' 2>/dev/null)"
+        [[ -z "$kage" ]] && kage="null"
+    fi
+
+    local maq_j="null"; [[ "$maq" =~ ^[0-9]+$ ]] && maq_j="$maq"
+    printf '{"auth_mode":"gssapi","tls_established":true,"tls_verified":true,"authenticated_bind":true,"bind_result":0,'
+    printf '"machine_account_quota":%s,"dsheuristics":"%s",' "$maq_j" "$(jesc "$dsh")"
+    printf '"unconstrained_deleg":%s,"unconstrained_sample":"%s","constrained_deleg":%s,"constrained_sample":"%s",' "$unc" "$(jesc "$uncs")" "$con" "$(jesc "$cons")"
+    printf '"rbcd":%s,"admincount":%s,"admincount_sample":"%s","laps_readable":%s,' "$rbcd" "$adm" "$(jesc "$adms")" "$laps"
+    printf '"adcs_cas":%s,"adcs_sample":"%s","krbtgt_age_days":%s}\n' "$adcs" "$(jesc "$adcss")" "$kage"
+}
 
 # jget <json> <key> — scalar string/number/bool value for a top-level-ish key
 jget() { JS="$1" KEY="$2" python3 -c '
@@ -476,6 +791,11 @@ audit_target() {
     local ffl_num="" ffl=""
     local enum_count=-1 enum_sample="" signing_required="null"
     local cldap_ok="false" cldap_forest="" cldap_dcdns="" cldap_site="" cldap_roles="" cldap_writable=""
+    local config_nc="" deep_enum_on="false" deep_controls=""
+    local authed_bind="false" tls_established="false" tls_verified="false" bind_result=""
+    local maq="" dsheur="" unc_deleg=0 unc_sample="" con_deleg=0 con_sample=""
+    local rbcd=0 admincount=0 adm_sample="" laps_readable=0 adcs_cas=0 adcs_sample="" krbtgt_age=""
+    local authed_requested_not_done=0
 
     # --- core interrogation (rootDSE / anon bind / enum / StartTLS) ----------
     local interro use_nmap_ro=0
@@ -483,17 +803,22 @@ audit_target() {
 
     # python interrogation always runs: it yields anon-bind, StartTLS, and acts
     # as the rootDSE/enum source when nmap is absent or returns nothing.
-    interro="$(pyprobe interrogate "$host" "$port" "$TIMEOUT" "$DO_ENUM")"
+    interro="$(pyprobe interrogate "$host" "$port" "$TIMEOUT" "$DO_ENUM" "$DO_DEEP_ENUM")"
     [[ "$(jget "$interro" reachable)" == "true" ]] && reachable="true"
     [[ "$(jget "$interro" anon_bind)" == "true" ]] && anon_bind="true"
     [[ "$(jget "$interro" starttls)" == "true" ]] && starttls="true"
+    [[ "$(jget "$interro" deep_enum)" == "true" ]] && deep_enum_on="true"
 
     naming_contexts="$(jget_attr "$interro" namingContexts)"
     default_nc="$(jget_attr "$interro" defaultNamingContext)"
+    # configurationNamingContext is parsed UNCONDITIONALLY (the authed posture reads need
+    # configNC — dSHeuristics, AD CS — even with --no-deep-enum).
+    config_nc="$(jget_attr "$interro" configurationNamingContext)"
     dfl_num="$(jget_attr "$interro" domainFunctionality)"
     ffl_num="$(jget_attr "$interro" forestFunctionality)"
     dnshost="$(jget_attr "$interro" dnsHostName)"
     sasl="$(jget_attr "$interro" supportedSASLMechanisms)"
+    deep_controls="$(jget_attr "$interro" supportedControl)"
     enum_count="$(jget "$interro" enum_count)"; [[ -z "$enum_count" ]] && enum_count=-1
     enum_sample="$(jget "$interro" enum_sample)"
 
@@ -533,6 +858,52 @@ audit_target() {
     if [[ ${DO_SIGNING} -eq 1 ]]; then
         local sj; sj="$(pyprobe signing "$host" "$port" "$TIMEOUT")"
         signing_required="$(jget "$sj" signing_required)"; [[ -z "$signing_required" ]] && signing_required="null"
+    fi
+
+    # --- credentialed READ-ONLY posture (opt-in --bind-dn/--bind-pw* or --ccache) ---
+    if [[ ${DO_BIND} -eq 1 ]]; then
+        local aj="" tls_kind="" tls_port=""
+        if [[ "$AUTH_MODE" == "gssapi" ]]; then
+            aj="$(ldapsearch_gssapi "$host" "$port" "$default_nc" "$config_nc")"
+        else
+            # simple bind: a real password is sent only over a TLS channel (LDAPS preferred,
+            # else StartTLS). With no TLS offered the bind is REFUSED (never cleartext).
+            if [[ "$ldaps" == "true" ]]; then tls_kind="ldaps"; tls_port="$LDAPS_PORT"
+            elif [[ "$starttls" == "true" ]]; then tls_kind="starttls"; tls_port="$port"; fi
+            if [[ -z "$tls_kind" ]]; then
+                problems+=("PRECONDITION: credentialed bind requested but neither LDAPS nor StartTLS is available — refusing to send the password over cleartext")
+                authed_requested_not_done=1
+            else
+                aj="$(pyauth "$host" "$tls_port" "$default_nc" "$tls_kind" "$INSECURE_BIND" "$CACERT" "$config_nc")"
+            fi
+        fi
+        if [[ -n "$aj" ]]; then
+            tls_established="$(jget "$aj" tls_established)"; [[ -z "$tls_established" ]] && tls_established="false"
+            tls_verified="$(jget "$aj" tls_verified)"; [[ -z "$tls_verified" ]] && tls_verified="false"
+            authed_bind="$(jget "$aj" authenticated_bind)"; [[ -z "$authed_bind" ]] && authed_bind="false"
+            bind_result="$(jget "$aj" bind_result)"
+            if [[ "$authed_bind" == "true" ]]; then
+                maq="$(jget "$aj" machine_account_quota)"
+                dsheur="$(jget "$aj" dsheuristics)"
+                unc_deleg="$(jget "$aj" unconstrained_deleg)"; unc_sample="$(jget "$aj" unconstrained_sample)"
+                con_deleg="$(jget "$aj" constrained_deleg)"; con_sample="$(jget "$aj" constrained_sample)"
+                rbcd="$(jget "$aj" rbcd)"
+                admincount="$(jget "$aj" admincount)"; adm_sample="$(jget "$aj" admincount_sample)"
+                laps_readable="$(jget "$aj" laps_readable)"
+                adcs_cas="$(jget "$aj" adcs_cas)"; adcs_sample="$(jget "$aj" adcs_sample)"
+                krbtgt_age="$(jget "$aj" krbtgt_age_days)"
+                for _z in maq unc_deleg con_deleg rbcd admincount laps_readable adcs_cas; do
+                    [[ "${!_z}" =~ ^[0-9]+$ ]] || printf -v "$_z" 0
+                done
+            else
+                authed_requested_not_done=1
+                local aerr; aerr="$(jget "$aj" error)"
+                problems+=("PRECONDITION: credentialed bind did not complete${aerr:+ — $aerr}${bind_result:+ (bind_result=$bind_result)}")
+            fi
+        elif [[ "$AUTH_MODE" == "gssapi" ]]; then
+            authed_requested_not_done=1
+            problems+=("PRECONDITION: GSSAPI bind via ldapsearch produced no result")
+        fi
     fi
 
     # --- CLDAP NetLogon ping (single unauth UDP datagram; rich AD topology) ---
@@ -589,7 +960,58 @@ audit_target() {
         problems+=("INFO: LDAPS present — channel-binding (CBT/ADV190023) enforcement needs an authenticated NTLM bind to confirm (verify with NetExec 'nxc ldap' or LdapRelayScan)")
     fi
 
+    # --- deep-enum (anonymous, default-on) notable controls ------------------
+    if [[ "$deep_enum_on" == "true" && -n "$deep_controls" ]]; then
+        local dc_note=""
+        printf '%s' "$deep_controls" | grep -q '1.2.840.113556.1.4.319' && dc_note+=" paged-results"
+        printf '%s' "$deep_controls" | grep -q '1.2.840.113556.1.4.841' && dc_note+=" dirsync"
+        printf '%s' "$deep_controls" | grep -q '1.2.840.113556.1.4.801' && dc_note+=" SD-flags"
+        [[ -n "$dc_note" ]] && problems+=("INFO: RootDSE exposes LDAP controls anonymously —${dc_note} (replication / SD metadata reachable pre-auth)")
+    fi
+
+    # --- authenticated-bind posture findings (only when a real logon succeeded) ---
+    if [[ "$authed_bind" == "true" ]]; then
+        if [[ "$maq" =~ ^[0-9]+$ && "$maq" -gt 0 ]]; then
+            if [[ "$adcs_cas" =~ ^[0-9]+$ && "$adcs_cas" -gt 0 ]]; then
+                problems+=("HIGH: ms-DS-MachineAccountQuota=${maq} with AD CS present — Certifried (CVE-2022-26923) precondition; any authenticated user can create a machine account and request a cert")
+            elif [[ "$maq" -eq 10 ]]; then
+                problems+=("INFO: ms-DS-MachineAccountQuota=10 (AD default) — noPac (CVE-2021-42278/42287) precondition; set to 0 if machine-account creation is not needed")
+            else
+                problems+=("MEDIUM: ms-DS-MachineAccountQuota=${maq} — authenticated users can create machine account(s); noPac/Certifried precondition")
+            fi
+        fi
+        if [[ "$unc_deleg" =~ ^[0-9]+$ && "$unc_deleg" -gt 0 ]]; then
+            problems+=("HIGH: ${unc_deleg} non-DC principal(s) trusted for UNCONSTRAINED delegation — Kerberos TGT theft / DC compromise if coerced${unc_sample:+ [${unc_sample}]}")
+        fi
+        if [[ "$con_deleg" =~ ^[0-9]+$ && "$con_deleg" -gt 0 ]]; then
+            problems+=("HIGH: ${con_deleg} account(s) with constrained delegation + protocol transition (TRUSTED_TO_AUTH) — S4U2Self/S4U2Proxy abuse${con_sample:+ [${con_sample}]}")
+        fi
+        if [[ "$rbcd" =~ ^[0-9]+$ && "$rbcd" -gt 0 ]]; then
+            problems+=("MEDIUM: resource-based constrained delegation configured on ${rbcd} object(s) (msDS-AllowedToActOnBehalfOfOtherIdentity populated)")
+        fi
+        # dSHeuristics: 1-indexed character 7 == 0-based index 6; ONLY the value '2' enables
+        # anonymous LDAP operations. Empty/short dSHeuristics = secure default (no finding).
+        if [[ -n "$dsheur" && ${#dsheur} -ge 7 && "${dsheur:6:1}" == "2" ]]; then
+            problems+=("HIGH: dSHeuristics=${dsheur} (char 7 = 2) — anonymous LDAP operations permitted (fLDAPBlockAnonOps relaxed); ties to anon-enum exposure")
+        fi
+        if [[ "$laps_readable" =~ ^[0-9]+$ && "$laps_readable" -gt 0 ]]; then
+            problems+=("HIGH: LAPS local-admin password readable by the bound principal on ${laps_readable} computer object(s) — ACL over-exposed (plaintext NOT requested/shown)")
+        fi
+        if [[ "$adcs_cas" =~ ^[0-9]+$ && "$adcs_cas" -gt 0 ]]; then
+            problems+=("INFO: ${adcs_cas} AD CS enrollment service(s) (pKIEnrollmentService) in the forest — review templates for ESC1-ESC8${adcs_sample:+ [${adcs_sample}]}")
+        fi
+        if [[ "$admincount" =~ ^[0-9]+$ && "$admincount" -gt 0 ]]; then
+            problems+=("INFO: ${admincount} adminCount=1 principal(s) — current/historical privileged accounts (AdminSDHolder-protected)${adm_sample:+ [${adm_sample}]}")
+        fi
+        if [[ "$krbtgt_age" =~ ^[0-9]+$ && "$krbtgt_age" -gt 180 ]]; then
+            problems+=("INFO: krbtgt password last set ${krbtgt_age} day(s) ago (>180d) — hygiene; weakens golden-ticket / noPac remediation posture")
+        fi
+    fi
+
     [[ ${#problems[@]} -gt 0 ]] && EXIT_CODE=1
+    # A credentialed bind the operator ASKED for but that did NOT run => exit 2 (precondition),
+    # dominating the findings-based exit 1 so "posture not assessed" never reads as "clean".
+    [[ ${authed_requested_not_done} -eq 1 ]] && EXIT_CODE=2
 
     # --- output --------------------------------------------------------------
     if [[ ${JSON} -eq 1 ]]; then
@@ -605,9 +1027,21 @@ audit_target() {
             "$(jesc "$naming_contexts")" "$(jesc "$default_nc")" "$(jesc "${dfl_num:+$dfl_num ($dfl)}")" "$(jesc "${ffl_num:+$ffl_num ($ffl)}")" "$(jesc "$dnshost")" "$(jesc "$sasl")"
         printf '"cldap":%s,"cldap_forest":"%s","cldap_dc_dns":"%s","cldap_site":"%s","cldap_roles":"%s","cldap_writable":%s,' \
             "$cldap_ok" "$(jesc "$cldap_forest")" "$(jesc "$cldap_dcdns")" "$(jesc "$cldap_site")" "$(jesc "$cldap_roles")" "$cw_json"
-        printf '"anon_enum_count":%s,"anon_enum_sample":"%s","signing_required":%s,"problems":[%s]}\n' \
+        printf '"anon_enum_count":%s,"anon_enum_sample":"%s","signing_required":%s,' \
             "$([[ "$enum_count" =~ ^[0-9]+$ ]] && echo "$enum_count" || echo null)" \
-            "$(jesc "$enum_sample")" "$signing_required" "$pj"
+            "$(jesc "$enum_sample")" "$signing_required"
+        if [[ ${DO_BIND} -eq 1 ]]; then
+            printf '"auth_mode":"%s","authenticated_bind":%s,"tls_established":%s,"tls_verified":%s,' \
+                "$AUTH_MODE" "$authed_bind" "$tls_established" "$tls_verified"
+            printf '"machine_account_quota":%s,"dsheuristics":"%s","unconstrained_deleg":%s,"constrained_deleg":%s,' \
+                "$([[ "$maq" =~ ^[0-9]+$ ]] && echo "$maq" || echo null)" "$(jesc "$dsheur")" "$unc_deleg" "$con_deleg"
+            printf '"rbcd":%s,"admincount":%s,"laps_readable":%s,"adcs_cas":%s,"krbtgt_age_days":%s,' \
+                "$rbcd" "$admincount" "$laps_readable" "$adcs_cas" \
+                "$([[ "$krbtgt_age" =~ ^[0-9]+$ ]] && echo "$krbtgt_age" || echo null)"
+            printf '"unconstrained_sample":"%s","constrained_sample":"%s","admincount_sample":"%s","adcs_sample":"%s",' \
+                "$(jesc "$unc_sample")" "$(jesc "$con_sample")" "$(jesc "$adm_sample")" "$(jesc "$adcs_sample")"
+        fi
+        printf '"problems":[%s]}\n' "$pj"
         return
     fi
 
@@ -627,6 +1061,18 @@ audit_target() {
     field "StartTLS"     "$starttls"
     [[ "$enum_count" =~ ^[0-9]+$ && "$enum_count" -ge 0 ]] && field "Anon enum" "${enum_count} object(s)${enum_sample:+ — $enum_sample}"
     [[ ${DO_SIGNING} -eq 1 ]] && field "Signing req" "$signing_required"
+    if [[ ${DO_BIND} -eq 1 ]]; then
+        field "Auth bind" "${AUTH_MODE} bound=${authed_bind}$([[ "$authed_bind" == "true" && "$AUTH_MODE" == "simple" ]] && echo " tls_verified=${tls_verified}")"
+        if [[ "$authed_bind" == "true" ]]; then
+            [[ "$maq" =~ ^[0-9]+$ ]] && field "MachineAcctQuota" "$maq"
+            [[ -n "$dsheur" ]] && field "dSHeuristics" "$dsheur"
+            field "Delegation" "unconstrained=${unc_deleg} constrained=${con_deleg} rbcd=${rbcd}"
+            field "LAPS readable" "$laps_readable"
+            field "adminCount=1" "$admincount"
+            field "AD CS CAs" "$adcs_cas"
+            [[ "$krbtgt_age" =~ ^[0-9]+$ ]] && field "krbtgt age (d)" "$krbtgt_age"
+        fi
+    fi
     if [[ ${#problems[@]} -eq 0 ]]; then ok "no exposures detected"
     else local p; for p in "${problems[@]}"; do warn "$p"; done; fi
 }
@@ -637,5 +1083,8 @@ if [[ ${JSON} -eq 0 ]]; then
     info "ldap-audit — ${#TARGETS[@]} target(s), backend=${bk}, timeout ${TIMEOUT}s"
     warn "authorized-use only: probe directories you own or are permitted to test"
 fi
+# credentialed banner always to stderr (never pollutes stdout / --json)
+[[ ${DO_BIND} -eq 1 ]] && printf '%s[!]%s %s\n' "${C_Y}" "${C_RST}" \
+    "credentialed READ-ONLY bind enabled (${AUTH_MODE}); one bind, no spray, no writes — AD logs this (DS event 1644 / SIEM)" >&2
 for t in "${TARGETS[@]}"; do audit_target "$t"; done
 exit "${EXIT_CODE}"

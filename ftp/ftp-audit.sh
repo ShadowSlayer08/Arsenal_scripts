@@ -29,6 +29,7 @@
 #     ./ftp-audit.sh --json ftp.example.com
 #     ./ftp-audit.sh --nse-intrusive ftp.example.com    # actively test backdoors
 #     ./ftp-audit.sh --no-nse ftp.example.com           # force python engine
+#     ./ftp-audit.sh --creds-file creds.txt ftps.example.com:990   # gated authed read-only enum
 #
 set -uo pipefail
 
@@ -39,6 +40,13 @@ TIMEOUT=10
 JSON=0
 USE_NSE=1
 NSE_INTRUSIVE=0
+CREDS=""                 # --creds USER:PASS  (raw; dropped from shell state after parse)
+CREDS_FILE=""            # --creds-file FILE  (argv-free; preferred)
+DO_AUTH=0                # gated authenticated read-only mode — DEFAULT OFF
+ALLOW_CLEARTEXT_AUTH=0   # send creds on a cleartext control channel — DEFAULT OFF
+CRED_USER=""
+CRED_PASS=""
+CREDS_SOURCE=""          # masked label for --json (never the password)
 TARGETS=()
 EXIT_CODE=0
 
@@ -69,6 +77,12 @@ OPTIONS:
         --nse-intrusive  Actively test vsftpd/proftpd backdoors (runs the exploit's
                          harmless 'id' probe — NOT read-only; off by default)
         --no-nse         Force the python3 engine even if nmap is installed
+        --creds U:P      Gated authenticated READ-ONLY enum (login dir, writable
+                         dirs via MLSD perm=, post-auth FEAT/SITE HELP). Single
+                         target only; prefer --creds-file / FTP_PASS. Default OFF.
+        --creds-file F   Read 'user:pass' (1 line) or user/pass (2 lines); argv-free
+        --allow-cleartext-auth
+                         Permit sending creds on a non-TLS channel (default OFF)
     -t, --timeout SEC    Connection timeout seconds (default: ${TIMEOUT})
         --json           Emit JSON (one object per host:port) instead of text
     -h, --help           Show this help
@@ -81,7 +95,11 @@ EXIT STATUS:
 SAFETY:
     Read-only by default. Anonymous login is tested but NOTHING is uploaded or
     deleted. Known-backdoor CVEs are flagged from the banner version only; the
-    active backdoor trigger runs ONLY with --nse-intrusive. AUTHORIZED USE ONLY.
+    active backdoor trigger runs ONLY with --nse-intrusive. The authenticated
+    mode (--creds) does ONE login and only read-only verbs (LIST/NLST/MLSD/MLST/
+    SIZE/MDTM/FEAT/SITE HELP) — never STOR/DELE/MKD/RMD/etc., no spray, no upload;
+    creds are sent over TLS unless --allow-cleartext-auth (TLS certs unverified).
+    AUTHORIZED USE ONLY.
 EOF
 }
 
@@ -91,6 +109,9 @@ while [[ $# -gt 0 ]]; do
         -p|--ports)      PORTS_DEFAULT="${2:?}"; shift 2 ;;
         --nse-intrusive) NSE_INTRUSIVE=1; shift ;;
         --no-nse)        USE_NSE=0; shift ;;
+        --creds)                CREDS="${2:?}"; DO_AUTH=1; shift 2 ;;
+        --creds-file)           CREDS_FILE="${2:?}"; DO_AUTH=1; shift 2 ;;
+        --allow-cleartext-auth) ALLOW_CLEARTEXT_AUTH=1; shift ;;
         -t|--timeout)    TIMEOUT="${2:?}"; shift 2 ;;
         --json)          JSON=1; shift ;;
         -h|--help)       usage; exit 0 ;;
@@ -101,6 +122,38 @@ while [[ $# -gt 0 ]]; do
 done
 [[ ${#TARGETS[@]} -eq 0 ]] && { err "no hosts given"; usage; exit 2; }
 
+# ---- gated authenticated mode: load credentials (argv-free preferred) -------
+# The secret is parsed into CRED_USER/CRED_PASS here and handed to the engine
+# ONLY via an environment assignment-prefix (never a child's argv, never disk).
+if [[ ${DO_AUTH} -eq 1 ]]; then
+    [[ ${#TARGETS[@]} -gt 1 ]] && { err "authenticated FTP enumeration is single-target; host lists / credential reuse are Mimir's lane"; exit 2; }
+    if [[ "${TARGETS[0]}" != *:* && "$PORTS_DEFAULT" == *,* ]]; then
+        err "authenticated mode: give one explicit host:port (not a multi-port default) so credentials target a single service"; exit 2
+    fi
+    if [[ -n "$CREDS_FILE" ]]; then
+        [[ -f "$CREDS_FILE" && -r "$CREDS_FILE" ]] || { err "--creds-file not a readable regular file: $CREDS_FILE"; exit 2; }
+        _l1=""; _l2=""
+        { IFS= read -r _l1 || true; IFS= read -r _l2 || true; } < "$CREDS_FILE"   # contents never echoed
+        _l1="${_l1%$'\r'}"; _l2="${_l2%$'\r'}"                                    # CRLF-tolerant
+        if [[ "$_l1" == *:* ]]; then CRED_USER="${_l1%%:*}"; CRED_PASS="${_l1#*:}"; else CRED_USER="$_l1"; CRED_PASS="$_l2"; fi
+        unset _l1 _l2
+    elif [[ "$CREDS" == *:* ]]; then
+        CRED_USER="${CREDS%%:*}"; CRED_PASS="${CREDS#*:}"      # password may itself contain ':'
+    else
+        CRED_USER="$CREDS"
+        [[ -n "${FTP_PASS:-}" ]] || { err "--creds without ':' needs the password in the FTP_PASS env var (keeps it off argv); or use --creds-file"; exit 2; }
+        CRED_PASS="$FTP_PASS"
+    fi
+    [[ -n "$CRED_USER" ]] || { err "--creds requires a username"; exit 2; }
+    CREDS=""; unset FTP_PASS   # drop the argv/env-sourced copies; the engine gets the pass only via CRED_PASS
+    CREDS_SOURCE="${CRED_USER}:***"
+    if ! have python3; then
+        printf '%s[!]%s authenticated enumeration needs python3 (not found); running unauthenticated checks only\n' "${C_Y}" "${C_RST}" >&2
+        DO_AUTH=0; CREDS_SOURCE=""
+    fi
+    [[ ${DO_AUTH} -eq 1 ]] && printf '%s[ftp-audit]%s authenticated read-only enumeration — authorized/lab use only; credentials go to ONE host, over TLS unless --allow-cleartext-auth\n' "${C_Y}" "${C_RST}" >&2
+fi
+
 ENGINE=""
 if [[ ${USE_NSE} -eq 1 ]] && have nmap; then ENGINE="nmap"
 elif have python3; then ENGINE="python3"
@@ -109,7 +162,7 @@ else err "need nmap or python3"; exit 2; fi
 
 # ---- embedded python3 FTP engine (banner, FEAT, AUTH TLS, anon login) -------
 read -r -d '' FTP_PY <<'PYEOF' || true
-import sys, socket, ssl, re
+import sys, socket, ssl, re, os
 try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")   # LF-only TSV + tolerate un-encodable server bytes (cp1252/C locale)
 except Exception: pass
 host=sys.argv[1]; port=int(sys.argv[2]); timeout=float(sys.argv[3])
@@ -126,6 +179,7 @@ def recv(s):
             chunk=s.recv(4096)
             if not chunk: break
             data+=chunk
+            if len(data) > 262144: break          # byte cap: a trickling server cannot balloon memory
             t=data.decode("latin1","replace")
             last=[l for l in t.split("\n") if l.strip()]
             if last:
@@ -145,6 +199,161 @@ def send(s,cmd):
     # swallow socket errors (recv() already does) so a dropped/hostile connection
     # mid-sequence degrades to empty replies instead of crashing the engine
     try: s.sendall((cmd+"\r\n").encode("latin1","replace"))
+    except Exception: pass
+
+# ---- GATED authenticated read-only enumeration (--creds) --------------------
+auth_user   = os.environ.get("FTP_USER", "")
+auth_pass   = os.environ.get("FTP_PASS", "")        # NEVER written to stdout/TSV/--json
+allow_clear = os.environ.get("FTP_ALLOW_CLEARTEXT", "0") == "1"
+# Hard read-only allow-list: ONLY these verbs may ever reach the socket in the
+# authenticated path. SITE is permitted solely as the exact form "SITE HELP";
+# every write/delete/rename verb (STOR STOU APPE DELE MKD RMD RNFR RNTO) and
+# every other SITE subcommand (EXEC CHMOD CPFR CPTO ...) is refused here, so it
+# can never reach the wire even if a future edit tried to send it.
+RO_CMDS = {"USER","PASS","AUTH","FEAT","PWD","TYPE","PASV","EPSV","MLSD","MLST",
+           "LIST","NLST","SIZE","MDTM","PBSZ","PROT","QUIT"}
+def rsend(sock, cmd):
+    verb = cmd.split(" ", 1)[0].upper()
+    if verb == "SITE":
+        if cmd.strip().upper() != "SITE HELP": raise RuntimeError("blocked non-read-only command")
+    elif verb not in RO_CMDS:
+        raise RuntimeError("blocked non-read-only command")
+    try: sock.sendall((cmd + "\r\n").encode("latin1", "replace"))
+    except Exception: pass
+
+def secure_channel(sock, host, implicit):
+    # Returns (sock, tls_used). tls_used is True ONLY after wrap_socket() returns
+    # AND a cipher is negotiated; any failure returns the ORIGINAL socket + False,
+    # so the caller never mistakes a failed handshake (or a bare 234 reply) for an
+    # encrypted channel and send the operator's password in cleartext.
+    if implicit:
+        try:
+            w = ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+            return (w, True) if w.cipher() else (sock, False)
+        except Exception:
+            return sock, False
+    try:
+        rsend(sock, "AUTH TLS")
+        if code(recv(sock)) == "234":
+            w = ssl._create_unverified_context().wrap_socket(sock, server_hostname=host)
+            if w.cipher(): return w, True
+    except Exception:
+        pass
+    return sock, False
+
+def _dataconn(sock, host, timeout, tls_used, caps):
+    # Prefer EPSV (returns a port only). On PASV, DISCARD the server-advertised IP
+    # and reconnect to the ORIGINAL host (anti FTP-bounce / SSRF). On a TLS control
+    # channel require PROT P — never downgrade the data channel to cleartext.
+    if tls_used:
+        rsend(sock, "PBSZ 0"); recv(sock)
+        rsend(sock, "PROT P")
+        if code(recv(sock)) != "200": return None
+    rsend(sock, "EPSV"); er = recv(sock); dport = None
+    m = re.search(r"\((.)\1\1(\d+)\1\)", er)                  # 229 (|||port|)
+    if code(er) == "229" and m:
+        dport = int(m.group(2))
+    else:
+        rsend(sock, "PASV"); pr = recv(sock)
+        mp = re.search(r"(\d+),(\d+),(\d+),(\d+),(\d+),(\d+)", pr)
+        if code(pr) == "227" and mp: dport = int(mp.group(5)) * 256 + int(mp.group(6))   # IP discarded on purpose
+    if not dport or dport < 1 or dport > 65535: return None
+    try:
+        d = socket.create_connection((host, dport), timeout=timeout); d.settimeout(timeout)
+        if tls_used: d = ssl._create_unverified_context().wrap_socket(d, server_hostname=host)
+        return d
+    except Exception:
+        return None
+
+def authed_enum(host, port, timeout, implicit, user, pw, allow_clear):
+    # NOTE: only non-secret labels/counts are ever emitted via out() below;
+    # auth_pass is NEVER passed to out(), a log, or any TSV/--json field.
+    try:
+        raw2 = socket.create_connection((host, port), timeout=timeout); raw2.settimeout(timeout)
+    except Exception:
+        out("AUTH_RESULT", "failed"); out("AUTH_NOTE", "connect failed"); return
+    if implicit:
+        sock, tls_used = secure_channel(raw2, host, True)
+        if not tls_used:
+            out("AUTH_RESULT", "skipped"); out("AUTH_NOTE", "implicit TLS failed")
+            try: raw2.close()
+            except Exception: pass
+            return
+        recv(sock)                                # banner (post-wrap)
+    else:
+        sock = raw2
+        recv(sock)                                # cleartext banner
+        sock, tls_used = secure_channel(sock, host, False)
+    out("AUTH_TLS_USED", "yes" if tls_used else "no")
+    if not tls_used and not allow_clear:
+        out("AUTH_RESULT", "refused_cleartext")
+        out("AUTH_NOTE", "cleartext control channel; credentials withheld (set --allow-cleartext-auth to override)")
+        try: rsend(sock, "QUIT"); recv(sock)
+        except Exception: pass
+        return
+    rsend(sock, "USER " + user); recv(sock)
+    rsend(sock, "PASS " + pw);   pr = recv(sock)
+    if code(pr) != "230":
+        out("AUTH_RESULT", "failed"); out("AUTH_NOTE", "authentication failed (one attempt; not retried)")
+        try: rsend(sock, "QUIT"); recv(sock)
+        except Exception: pass
+        return
+    out("AUTH_RESULT", "success")
+    rsend(sock, "PWD"); pr = recv(sock)
+    m = re.search(r'257 "((?:[^"]|"")*)"', pr); cwd = (m.group(1).replace('""', '"') if m else "")
+    out("AUTH_CWD", cwd)
+    rsend(sock, "FEAT"); feat2 = recv(sock); caps2 = set()
+    for line in feat2.split("\n"):
+        f = line.strip().upper()
+        if f[:3].isdigit(): f = f[4:].strip() if len(f) > 4 else f
+        for cap in ("PROT","PBSZ","CCC","MLST","MLSD","REST","SIZE","EPSV","UTF8"):
+            if f.startswith(cap): caps2.add(cap)
+    if caps2: out("AUTH_FEAT", ",".join(sorted(caps2)))
+    # MLST of the login dir => does THIS account have write perms on its OWN cwd?
+    try:
+        rsend(sock, "MLST"); ml = recv(sock)
+        mp = re.search(r"perm=([A-Za-z]+)", ml)
+        if mp:
+            perm = mp.group(1).lower(); out("AUTH_PERM", perm)
+            if any(ch in perm for ch in "acdfmpw"):
+                out("AUTH_WRITABLE", "yes"); out("AUTH_WDIR", cwd)
+    except Exception: pass
+    # bounded read-only listing of the login dir (<=256 KiB, <=2000 entries)
+    try:
+        d = _dataconn(sock, host, timeout, tls_used, caps2)
+        if d is None:
+            out("AUTH_NOTE", "no data channel (listing skipped)")
+        else:
+            rsend(sock, "MLSD" if "MLSD" in caps2 else "LIST"); recv(sock)
+            buf = b""
+            try:
+                while len(buf) < 262144:
+                    chunk = d.recv(4096)
+                    if not chunk: break
+                    buf += chunk
+            except Exception: pass
+            try: d.close()
+            except Exception: pass
+            try: recv(sock)                       # completion reply
+            except Exception: pass
+            rows = [l for l in buf.decode("latin1", "replace").split("\n") if l.strip()][:2000]
+            out("AUTH_ENTRIES", str(len(rows)))
+            sample = []
+            for l in rows:
+                parts = l.strip().split()
+                nm = l.split(";")[-1].strip() if ";" in l else (parts[-1] if parts else "")
+                if nm and len(sample) < 10: sample.append(nm)
+            if sample: out("AUTH_SAMPLE", ",".join(sample)[:300])
+    except Exception:
+        out("AUTH_NOTE", "listing error")
+    # SITE HELP surface (read-only; rsend permits only the exact "SITE HELP" form)
+    try:
+        rsend(sock, "SITE HELP"); sh = recv(sock)
+        words = set(w for w in re.findall(r"[A-Z]{3,}", sh.upper())
+                    if w not in ("SITE","HELP","THE","FOLLOWING","COMMANDS","RECOGNIZED","ARE","AND"))
+        if words: out("AUTH_SITE", ",".join(sorted(words))[:300])
+    except Exception: pass
+    try: rsend(sock, "QUIT"); recv(sock)
     except Exception: pass
 
 try:
@@ -227,6 +436,12 @@ if anon=="yes":
     except Exception: pass
 try: send(s,"QUIT"); recv(s)
 except Exception: pass
+
+# GATED: one authenticated read-only login + enumeration on a SEPARATE socket
+if auth_user:
+    try: authed_enum(host, port, timeout, implicit, auth_user, auth_pass, allow_clear)
+    except Exception:
+        out("AUTH_RESULT", "failed"); out("AUTH_NOTE", "auth/enum error")
 PYEOF
 
 # ---- known-vuln FTP fingerprint from banner --------------------------------
@@ -285,6 +500,7 @@ py_probe() {  # <host> <port>
     local host="$1" port="$2" k v
     PY_BANNER=""; PY_ANON=""; PY_AUTHTLS=""; PY_IMPLICIT=""; PY_TLS=""; PY_SYST=""; PY_DEAD=1
     PY_CAPS=""; PY_PERM=""; PY_WRITABLE=""; PY_SITE=""
+    PY_AUTH_RESULT=""; PY_AUTH_TLS=""; PY_AUTH_CWD=""; PY_AUTH_ENTRIES=""; PY_AUTH_SAMPLE=""; PY_AUTH_WRITABLE=""; PY_AUTH_WDIR=""; PY_AUTH_PERM=""; PY_AUTH_FEAT=""; PY_AUTH_SITE=""; PY_AUTH_NOTE=""
     while IFS=$'\t' read -r k v; do
         case "$k" in
             BANNER)       PY_BANNER="$v"; PY_DEAD=0 ;;
@@ -297,9 +513,21 @@ py_probe() {  # <host> <port>
             PERM)         PY_PERM="$v" ;;
             WRITABLE)     PY_WRITABLE="$v" ;;
             SITE_CMDS)    PY_SITE="$v" ;;
+            AUTH_RESULT)   PY_AUTH_RESULT="$v" ;;
+            AUTH_TLS_USED) PY_AUTH_TLS="$v" ;;
+            AUTH_CWD)      PY_AUTH_CWD="$v" ;;
+            AUTH_ENTRIES)  PY_AUTH_ENTRIES="$v" ;;
+            AUTH_SAMPLE)   PY_AUTH_SAMPLE="$v" ;;
+            AUTH_WRITABLE) PY_AUTH_WRITABLE="$v" ;;
+            AUTH_WDIR)     PY_AUTH_WDIR="$v" ;;
+            AUTH_PERM)     PY_AUTH_PERM="$v" ;;
+            AUTH_FEAT)     PY_AUTH_FEAT="$v" ;;
+            AUTH_SITE)     PY_AUTH_SITE="$v" ;;
+            AUTH_NOTE)     PY_AUTH_NOTE="$v" ;;
             ERR)          PROBLEMS+=("probe error: $v") ;;
         esac
-    done < <(python3 -I -c "$FTP_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)
+    done < <(FTP_USER="$CRED_USER" FTP_PASS="$CRED_PASS" FTP_ALLOW_CLEARTEXT="$ALLOW_CLEARTEXT_AUTH" \
+             python3 -I -c "$FTP_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)
 }
 
 # ------------------------------------------------------------------- audit --
@@ -313,6 +541,7 @@ audit_target() {
     NSE_BANNER=""; NSE_ANON=""; NSE_AUTHTLS=""
     PY_BANNER=""; PY_ANON=""; PY_AUTHTLS=""; PY_IMPLICIT=""; PY_TLS=""; PY_SYST=""; PY_DEAD=1
     PY_CAPS=""; PY_PERM=""; PY_WRITABLE=""; PY_SITE=""
+    PY_AUTH_RESULT=""; PY_AUTH_TLS=""; PY_AUTH_CWD=""; PY_AUTH_ENTRIES=""; PY_AUTH_SAMPLE=""; PY_AUTH_WRITABLE=""; PY_AUTH_WDIR=""; PY_AUTH_PERM=""; PY_AUTH_FEAT=""; PY_AUTH_SITE=""; PY_AUTH_NOTE=""
 
     if [[ "$ENGINE" == "nmap" ]]; then
         nse_probe "$host" "$port"
@@ -362,6 +591,21 @@ audit_target() {
     # dangerous SITE command surface
     echo "$PY_SITE" | grep -qiE '(^|,)EXEC(,|$)' && PROBLEMS+=("SITE EXEC advertised (command-execution surface; verify authorization)")
 
+    # --- GATED authenticated read-only enumeration findings (--creds) --------
+    # A low-priv account writing to its OWN login dir is NORMAL (reported as an
+    # INFO context field, not a finding). Only a writable server ROOT '/' (a
+    # shared/system location) or an exposed SITE RCE/copy surface is a finding.
+    if [[ ${DO_AUTH} -eq 1 && "$PY_AUTH_RESULT" == "success" ]]; then
+        [[ "$PY_AUTH_WRITABLE" == "yes" && "$PY_AUTH_WDIR" == "/" ]] && \
+            PROBLEMS+=("authenticated account can write to the server ROOT '/' (MLST perm=${PY_AUTH_PERM:-?}; no STOR attempted) — shared/system write exposure")
+        echo "$PY_AUTH_SITE" | grep -qiE '(^|,)(CPFR|CPTO)(,|$)' && \
+            PROBLEMS+=("authenticated SITE CPFR/CPTO exposed to this account — ProFTPD mod_copy file read/write surface (CVE-2015-3306); verify with cve-lookup")
+        echo "$PY_AUTH_SITE" | grep -qiE '(^|,)EXEC(,|$)' && \
+            PROBLEMS+=("authenticated SITE EXEC exposed to this account (command-execution surface; verify authorization)")
+        [[ "$PY_AUTH_TLS" == "no" ]] && \
+            PROBLEMS+=("credentials were accepted over a CLEARTEXT control channel (--allow-cleartext-auth) — TLS was not used for this login")
+    fi
+
     [[ ${#PROBLEMS[@]} -gt 0 ]] && EXIT_CODE=1
 
     if [[ ${JSON} -eq 1 ]]; then
@@ -372,8 +616,13 @@ audit_target() {
             "$(jesc "$host")" "$(jesc "$port")" "$ENGINE"
         printf '"banner":"%s","product":"%s","version":"%s","anonymous":"%s","auth_tls":"%s","tls":"%s",' \
             "$(jesc "$banner")" "$(jesc "$FTP_PRODUCT")" "$(jesc "$FTP_VERSION")" "$(jesc "$anon")" "$(jesc "$authtls")" "$(jesc "$tls")"
-        printf '"syst":"%s","feat_caps":"%s","writable":"%s","perm":"%s","site_commands":"%s","problems":[%s]}\n' \
-            "$(jesc "$syst")" "$(jesc "$PY_CAPS")" "$(jesc "${PY_WRITABLE:-no}")" "$(jesc "$PY_PERM")" "$(jesc "$PY_SITE")" "$pj"
+        printf '"syst":"%s","feat_caps":"%s","writable":"%s","perm":"%s","site_commands":"%s",' \
+            "$(jesc "$syst")" "$(jesc "$PY_CAPS")" "$(jesc "${PY_WRITABLE:-no}")" "$(jesc "$PY_PERM")" "$(jesc "$PY_SITE")"
+        if [[ ${DO_AUTH} -eq 1 ]]; then
+            printf '"creds_source":"%s","auth_result":"%s","auth_tls_used":"%s","auth_cwd":"%s","auth_entries":"%s","auth_writable":"%s","auth_writable_dir":"%s","auth_perm":"%s","auth_sample":"%s","auth_feat":"%s","auth_site":"%s","auth_note":"%s",' \
+                "$(jesc "$CREDS_SOURCE")" "$(jesc "$PY_AUTH_RESULT")" "$(jesc "$PY_AUTH_TLS")" "$(jesc "$PY_AUTH_CWD")" "$(jesc "$PY_AUTH_ENTRIES")" "$(jesc "${PY_AUTH_WRITABLE:-no}")" "$(jesc "$PY_AUTH_WDIR")" "$(jesc "$PY_AUTH_PERM")" "$(jesc "$PY_AUTH_SAMPLE")" "$(jesc "$PY_AUTH_FEAT")" "$(jesc "$PY_AUTH_SITE")" "$(jesc "$PY_AUTH_NOTE")"
+        fi
+        printf '"problems":[%s]}\n' "$pj"
         return
     fi
 
@@ -386,6 +635,15 @@ audit_target() {
     [[ -n "$PY_CAPS" ]] && field "FEAT caps" "$PY_CAPS"
     [[ "$PY_WRITABLE" == "yes" ]] && field "Anon writable" "yes (perm=${PY_PERM})"
     [[ -n "$syst" ]] && field "SYST" "$syst"
+    if [[ ${DO_AUTH} -eq 1 ]]; then
+        field "Auth user"  "${CRED_USER} (result=${PY_AUTH_RESULT:-?}, TLS=${PY_AUTH_TLS:-?}; password hidden)"
+        [[ -n "$PY_AUTH_CWD" ]]     && field "Auth cwd"     "$PY_AUTH_CWD"
+        [[ -n "$PY_AUTH_ENTRIES" ]] && field "Auth listing" "${PY_AUTH_ENTRIES} entries${PY_AUTH_SAMPLE:+ — ${PY_AUTH_SAMPLE}}"
+        [[ "$PY_AUTH_WRITABLE" == "yes" ]] && field "Auth writable" "yes (dir=${PY_AUTH_WDIR:-?} perm=${PY_AUTH_PERM:-?}; no STOR attempted)"
+        [[ -n "$PY_AUTH_FEAT" ]]    && field "Auth FEAT"    "$PY_AUTH_FEAT"
+        [[ -n "$PY_AUTH_SITE" ]]    && field "Auth SITE"    "$PY_AUTH_SITE"
+        [[ -n "$PY_AUTH_NOTE" ]]    && field "Auth note"    "$PY_AUTH_NOTE"
+    fi
     if [[ ${#PROBLEMS[@]} -eq 0 ]]; then ok "no issues detected"
     else local p; for p in "${PROBLEMS[@]}"; do warn "$p"; done; fi
 }

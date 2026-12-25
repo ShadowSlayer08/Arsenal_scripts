@@ -50,6 +50,15 @@ VULN=0
 BACKEND="auto"          # auto | nmap | python
 TARGETS=()
 EXIT_CODE=0
+# ---- Phase-3 gated opt-ins (default OFF; both stay read-only/detection-only) --
+CREDS=""                # --creds 'USER%PASS' (or DOMAIN\USER%PASS); authenticated enum
+CREDS_FILE=""           # --creds-file: read USER%PASS from line 1 of a 0600 file (argv-free)
+RPC_SURFACE=0           # --rpc-surface: detection-only MS-RPC named-pipe reachability map
+CRED_USER=""; CRED_PASS=""; CRED_DOMAIN=""; CREDS_LABEL=""   # parsed once; PASS never hits argv/json
+AUTHFILE=""; NSE_CRED_FILE=""
+_CLEANUP_FILES=()
+cleanup() { [[ ${#_CLEANUP_FILES[@]} -gt 0 ]] && rm -f "${_CLEANUP_FILES[@]}" 2>/dev/null; }
+trap cleanup EXIT INT TERM HUP
 
 if [[ -t 1 && "${NO_COLOR:-}" == "" ]]; then
     C_RST=$'\e[0m'; C_R=$'\e[31m'; C_G=$'\e[32m'; C_Y=$'\e[33m'
@@ -84,6 +93,15 @@ OPTIONS:
                         (read-only but logged) RPC share/user enumeration.
         --vuln          Also run detection-only NSE: smb-vuln-ms17-010 and
                         smb-vuln-cve-2020-0796 (SMBGhost).
+        --creds 'U%P'   Opt-in AUTHENTICATED read-only enumeration (also DOMAIN\\U%P).
+                        Omit %P to take the password from \$SMB_PASS. Single logon,
+                        no spray; shares/users/sessions/groups the authed principal
+                        can see. Read-only verbs only (no write/delete/exec).
+        --creds-file F  Read U%P from line 1 of a 0600 file (keeps the secret off
+                        every argv, including smb-audit's own). Recommended on shared hosts.
+        --rpc-surface   Detection-only map of reachable MS-RPC named pipes (spooler/
+                        efsrpc/netlogon/samr/lsarpc/winreg). CREATE-open/BIND only —
+                        never invokes a coercion or exploit method.
         --backend B     auto | nmap | python  (default: auto)
         --json          Emit JSON instead of text
     -h, --help          Show this help
@@ -131,6 +149,9 @@ while [[ $# -gt 0 ]]; do
         -t|--timeout) TIMEOUT="${2:?}"; shift 2 ;;
         --safe)       SAFE=1; shift ;;
         --vuln)       VULN=1; shift ;;
+        --creds)      CREDS="${2:?}"; shift 2 ;;
+        --creds-file) CREDS_FILE="${2:?}"; shift 2 ;;
+        --rpc-surface) RPC_SURFACE=1; shift ;;
         --backend)    BACKEND="${2:?}"; shift 2 ;;
         --json)       JSON=1; shift ;;
         -h|--help)    usage; exit 0 ;;
@@ -269,6 +290,32 @@ if usr:
         m = re.search(r'([^\s\\]+\\[^\s()]+)\s*\(RID:\s*(\d+)\)', ln)
         if m:
             emit("USER", "%s|%s" % (m.group(1), m.group(2)))
+
+# ---- smb-enum-sessions: logged-in users / active sessions (authed) ----
+ses = scripts.get('smb-enum-sessions', '')
+if ses:
+    for ln in lines(ses):
+        if ln.lower().startswith(('users logged', 'active smb', 'note', 'account_used')):
+            continue
+        m = re.search(r'([^\s\\|]+\\[^\s()]+)', ln)
+        if m:
+            emit("SESSION", m.group(1))
+
+# ---- smb-enum-groups: DOMAIN\Group (RID: n) (authed) ----
+grp = scripts.get('smb-enum-groups', '')
+if grp:
+    for ln in lines(grp):
+        m = re.search(r'([^\s\\|]+\\[^(]+?)\s*\(RID:\s*(\d+)\)', ln)
+        if m:
+            emit("GROUP", "%s|%s" % (m.group(1).strip(), m.group(2)))
+
+# ---- smb-enum-domains: domain password policy (authed) ----
+dom = scripts.get('smb-enum-domains', '')
+if dom:
+    m = re.search(r'Minimum password length:\s*(\d+)', dom, re.I)
+    if m: emit("MIN_PW_LEN", m.group(1))
+    m = re.search(r'Password properties:\s*(.*)', dom, re.I)
+    if m: emit("PW_COMPLEX", m.group(1).strip())
 
 # ---- vuln scripts ----
 for vid, label in (('smb-vuln-ms17-010', 'ms17-010'),
@@ -464,6 +511,113 @@ except Exception:
     pass
 PY
 
+# =============================================================================
+# RPC named-pipe SURFACE map (--rpc-surface), stdlib fallback. DETECTION ONLY:
+# establishes a NULL (anonymous) SMB2 session, connects IPC$, and does an SMB2
+# CREATE "open" of each candidate pipe to test reachability. It sends NO DCE/RPC
+# PDU at all — no BIND, no REQUEST, no opnum — so it is structurally incapable of
+# invoking any RPC method (coercion or otherwise). Interface/CVE anchors are
+# attached by name in bash; "bound" confirmation comes only from native
+# rpcclient/rpcdump when present. Best-effort; never raises.
+# =============================================================================
+read -r -d '' RPC_PY <<'PY' || true
+import sys, socket, os, struct
+try: sys.stdout.reconfigure(newline="\n", errors="backslashreplace")
+except Exception: pass
+host = sys.argv[1]; port = int(sys.argv[2]); tmo = float(sys.argv[3])
+def emit(k, v): sys.stdout.write("%s\t%s\n" % (k, v))
+def nb(p): return b"\x00" + len(p).to_bytes(3, "big") + p
+def recv_nb(s):
+    hdr = b""
+    while len(hdr) < 4:
+        c = s.recv(4 - len(hdr))
+        if not c: return b""
+        hdr += c
+    n = int.from_bytes(hdr[1:4], "big"); buf = b""
+    while len(buf) < n:
+        c = s.recv(n - len(buf))
+        if not c: break
+        buf += c
+    return buf
+def h2(cmd, mid, sid=b"\x00" * 8, tid=0):
+    return (b"\xfeSMB" + struct.pack("<H", 64) + b"\x00\x00" + b"\x00\x00\x00\x00"
+            + struct.pack("<H", cmd) + struct.pack("<H", 1) + b"\x00\x00\x00\x00"
+            + b"\x00\x00\x00\x00" + struct.pack("<Q", mid) + b"\x00\x00\x00\x00"
+            + struct.pack("<I", tid) + sid + b"\x00" * 16)
+DIALECTS = [0x0202, 0x0210, 0x0300, 0x0302]
+# candidate named pipes probed for mere openability (reachability)
+PIPES = ["spoolss", "efsrpc", "netlogon", "samr", "lsarpc", "winreg"]
+def neg_body():
+    return (struct.pack("<H", 36) + struct.pack("<H", len(DIALECTS)) + struct.pack("<H", 1)
+            + b"\x00\x00" + b"\x00\x00\x00\x00" + os.urandom(16) + b"\x00" * 8
+            + b"".join(struct.pack("<H", d) for d in DIALECTS))
+def ntlm_type1():
+    FL = (0x00000001 | 0x00000004 | 0x00000200 | 0x80000000)
+    return (b"NTLMSSP\x00" + struct.pack("<I", 1) + struct.pack("<I", FL)
+            + struct.pack("<HHI", 0, 0, 0) + struct.pack("<HHI", 0, 0, 0) + b"\x00" * 8)
+def ntlm_type3_anon():
+    # all six fields empty + NEGOTIATE_ANONYMOUS(0x800) => anonymous logon, NO crypto
+    FL = (0x00000001 | 0x00000004 | 0x00000200 | 0x00000800)
+    f = struct.pack("<HHI", 0, 0, 64)
+    return b"NTLMSSP\x00" + struct.pack("<I", 3) + f * 6 + struct.pack("<I", FL)
+def sess_setup(blob, sid=b"\x00" * 8):
+    return (struct.pack("<H", 25) + b"\x00" + b"\x01" + struct.pack("<I", 0)
+            + struct.pack("<I", 0) + struct.pack("<H", 88) + struct.pack("<H", len(blob))
+            + struct.pack("<Q", 0) + blob)
+def status(r): return struct.unpack("<I", r[8:12])[0] if len(r) >= 12 else 0xFFFFFFFF
+def main():
+    try:
+        s = socket.create_connection((host, port), timeout=tmo); s.settimeout(tmo)
+    except Exception:
+        return
+    try:
+        s.sendall(nb(h2(0, 0) + neg_body()))                    # NEGOTIATE
+        if len(recv_nb(s)) < 64: return
+        s.sendall(nb(h2(1, 1) + sess_setup(ntlm_type1())))      # SESSION_SETUP (type1)
+        r = recv_nb(s)
+        if len(r) < 48: return
+        sid = r[40:48]                                          # SessionId from the challenge
+        if status(r) not in (0xC0000016, 0x0): return           # MORE_PROCESSING_REQUIRED
+        s.sendall(nb(h2(1, 2, sid) + sess_setup(ntlm_type3_anon(), sid)))  # type3 anonymous
+        r = recv_nb(s)
+        if status(r) != 0x0: return                            # anonymous logon refused
+        path = ("\\\\%s\\IPC$" % host).encode("utf-16-le")
+        tc = struct.pack("<H", 9) + b"\x00\x00" + struct.pack("<H", 72) + struct.pack("<H", len(path)) + path
+        s.sendall(nb(h2(3, 3, sid) + tc))                       # TREE_CONNECT IPC$
+        r = recv_nb(s)
+        if status(r) != 0x0: return
+        tid = struct.unpack("<I", r[36:40])[0]
+        emit("RPC_SESSION", "null")
+        mid = 4
+        for name in PIPES:
+            nm = name.encode("utf-16-le")
+            cr = (struct.pack("<H", 57) + b"\x00" + b"\x00" + struct.pack("<I", 2)
+                  + b"\x00" * 8 + b"\x00" * 8 + struct.pack("<I", 0x00120089)
+                  + struct.pack("<I", 0) + struct.pack("<I", 3) + struct.pack("<I", 1)
+                  + struct.pack("<I", 0) + struct.pack("<H", 120) + struct.pack("<H", len(nm))
+                  + struct.pack("<I", 0) + struct.pack("<I", 0) + (nm or b"\x00"))
+            try:
+                s.sendall(nb(h2(5, mid, sid, tid) + cr)); mid += 1
+                rr = recv_nb(s)
+                if status(rr) == 0x0:
+                    emit("RPC_PIPE_OPEN", name)
+                    if len(rr) >= 80:                           # CLOSE the handle we opened
+                        fid = rr[64 + 64:64 + 80] if len(rr) >= 64 + 80 else b""
+                        if len(fid) == 16:
+                            cl = struct.pack("<H", 24) + b"\x00\x00" + b"\x00\x00\x00\x00" + fid
+                            try: s.sendall(nb(h2(6, mid, sid, tid) + cl)); mid += 1; recv_nb(s)
+                            except Exception: pass
+            except Exception:
+                break
+        try: s.close()
+        except Exception: pass
+    except Exception:
+        try: s.close()
+        except Exception: pass
+try: main()
+except Exception: pass
+PY
+
 # ---------------------------------------------------------- end-of-life OS --
 # returns non-empty (the matched label) when an OS string is a known EOL build
 eol_os() {
@@ -546,6 +700,82 @@ enrich_native() {
     fi
 }
 
+# --------------------------------------------- authenticated native enrich --
+# Only runs in the no-nmap path (lockout minimisation). Read-only verb allowlist;
+# the credential reaches smbclient/rpcclient ONLY via the 0600 -A authfile.
+enrich_auth() {
+    local host="$1" line
+    [[ -n "$AUTHFILE" && -s "$AUTHFILE" ]] || return 0
+    if have smbclient; then
+        local sl
+        sl="$(cap smbclient -A "$AUTHFILE" -g -L "//${host}" 2>/dev/null)"
+        if printf '%s' "$sl" | grep -qiE '^(Disk|IPC|Printer)\|'; then
+            AUTH_OK="yes"
+            while IFS='|' read -r stype sname _; do
+                [[ "$stype" =~ ^(Disk|IPC|Printer)$ ]] || continue
+                [[ -n "$sname" ]] && SHARES+=("${sname}|<none>|authed|${stype}")   # authed access -> 'current' column
+            done < <(printf '%s\n' "$sl")
+        fi
+    fi
+    if have rpcclient; then
+        local ru rg pw
+        ru="$(cap rpcclient -A "$AUTHFILE" "$host" -c 'enumdomusers' 2>/dev/null)"
+        while IFS= read -r line; do
+            [[ "$line" =~ user:\[([^]]+)\][[:space:]]*rid:\[0x([0-9a-fA-F]+)\] ]] || continue
+            AUTH_OK="yes"; USERS+=("${BASH_REMATCH[1]}|$(( 16#${BASH_REMATCH[2]} ))")
+        done < <(printf '%s\n' "$ru")
+        rg="$(cap rpcclient -A "$AUTHFILE" "$host" -c 'enumdomgroups' 2>/dev/null)"
+        while IFS= read -r line; do
+            [[ "$line" =~ group:\[([^]]+)\][[:space:]]*rid:\[0x([0-9a-fA-F]+)\] ]] || continue
+            DOM_GROUPS+=("${BASH_REMATCH[1]}|$(( 16#${BASH_REMATCH[2]} ))")
+        done < <(printf '%s\n' "$rg")
+        if [[ -z "$MIN_PW_LEN" ]]; then
+            pw="$(cap rpcclient -A "$AUTHFILE" "$host" -c 'getdompwinfo' 2>/dev/null)"
+            [[ -n "$pw" ]] && MIN_PW_LEN="$(printf '%s' "$pw" | sed -n 's/.*min_password_length:[[:space:]]*\([0-9]\{1,\}\).*/\1/p' | head -1)"
+        fi
+    fi
+    [[ -z "$AUTH_OK" ]] && AUTH_OK="failed"
+}
+
+# ------------------------------------------- RPC named-pipe surface (det.) --
+# Detection-only. python RPC_PY = CREATE-open reachability over a NULL session
+# (no DCE PDU, no opnum). Native bind-confirm via rpcdump.py/rpcmap.py is run
+# ANONYMOUSLY (bare host, NO credential on argv) so Impacket never receives the
+# secret; rpcdump/rpcmap are read-only interface listers.
+rpc_surface() {
+    local host="$1" k v meta name iface cve rest reach bound dump=""
+    declare -A _reach=() _bound=()
+    if ! have python3 && ! have rpcdump.py && ! have rpcmap.py; then
+        printf '%s[!]%s --rpc-surface needs python3 or rpcdump.py/rpcmap.py; skipping\n' "${C_Y}" "${C_RST}" >&2
+        return 0
+    fi
+    if have python3; then
+        while IFS=$'\t' read -r k v; do
+            [[ "$k" == "RPC_PIPE_OPEN" ]] && _reach["$v"]=1
+        done < <(python3 -I -c "$RPC_PY" "$host" "$port" "$TIMEOUT" 2>/dev/null)
+    fi
+    if have rpcdump.py; then dump="$(cap rpcdump.py "$host" 2>/dev/null)"
+    elif have rpcmap.py; then dump="$(cap rpcmap.py "ncacn_ip_tcp:$host" 2>/dev/null)"; fi
+    if [[ -n "$dump" ]]; then
+        printf '%s' "$dump" | grep -qiE 'MS-RPRN|spoolss'  && _bound[spoolss]=1
+        printf '%s' "$dump" | grep -qiE 'MS-EFSR|efsr'     && _bound[efsrpc]=1
+        printf '%s' "$dump" | grep -qiE 'MS-NRPC|netlogon' && _bound[netlogon]=1
+        printf '%s' "$dump" | grep -qiE 'MS-DRSR|drsuapi'  && _bound[drsuapi]=1
+        printf '%s' "$dump" | grep -qiE 'MS-SAMR|samr'     && _bound[samr]=1
+        printf '%s' "$dump" | grep -qiE 'MS-LSA|lsarpc'    && _bound[lsarpc]=1
+        printf '%s' "$dump" | grep -qiE 'MS-RRP|winreg'    && _bound[winreg]=1
+    fi
+    for meta in "spoolss|MS-RPRN|CVE-2021-34527" "efsrpc|MS-EFSR|CVE-2021-36942" \
+                "netlogon|MS-NRPC|CVE-2020-1472" "drsuapi|MS-DRSR|" \
+                "samr|MS-SAMR|" "lsarpc|MS-LSARPC|" "winreg|MS-RRP|"; do
+        name="${meta%%|*}"; rest="${meta#*|}"; iface="${rest%%|*}"; cve="${rest#*|}"
+        reach="no"; bound="no"
+        [[ -n "${_reach[$name]:-}" ]] && reach="yes"
+        [[ -n "${_bound[$name]:-}" ]] && { bound="yes"; reach="yes"; }
+        [[ "$reach" == "yes" ]] && RPC_PIPES+=("${name}|${iface}|${reach}|${bound}|${cve}")
+    done
+}
+
 # ------------------------------------------------------------- run one host --
 audit_host() {
     local target="$1" host port
@@ -561,6 +791,7 @@ audit_host() {
     local MIN_PW_LEN="" PW_COMPLEX="" MAC_ADDR=""
     local DIALECTS=() SHARES=() SHARE_NAMES=() USERS=() VULNS=()
     local problems=() checks=()
+    local AUTH_OK="" RPC_PIPES=() SESSIONS=() DOM_GROUPS=()
 
     # choose backend
     local use="$BACKEND"
@@ -577,10 +808,16 @@ audit_host() {
     if [[ "$use" == "nmap" ]]; then
         local scripts="smb-protocols,smb2-security-mode,smb-security-mode,smb-os-discovery"
         [[ $SAFE -eq 0 ]] && scripts+=",smb-enum-shares,smb-enum-users"
+        local nse_args=()
+        if [[ -n "$CREDS" && -n "$NSE_CRED_FILE" && $SAFE -eq 0 ]]; then
+            scripts+=",smb-enum-sessions,smb-enum-domains,smb-enum-groups"  # authenticated enum
+            nse_args=(--script-args-file "$NSE_CRED_FILE")                  # creds via 0600 file, never argv
+            AUTH_OK="attempted"
+        fi
         [[ $VULN -eq 1 ]] && scripts+=",smb-vuln-ms17-010,smb-vuln-cve-2020-0796"
         local xml
         xml="$(nmap -Pn -n -sT -p "$port" --host-timeout "${TIMEOUT}s" \
-                   -oX - --script "$scripts" "$host" 2>/dev/null)"
+                   -oX - --script "$scripts" "${nse_args[@]}" "$host" 2>/dev/null)"
         kv="$(printf '%s' "$xml" | python3 -I -c "$PARSE_PY" "$port" 2>/dev/null)"
         # the python negotiate engine ALSO runs under the nmap backend, to add the
         # unauth NTLMSSP identity + ServerGUID/uptime + SMBGhost precondition nmap omits
@@ -614,6 +851,10 @@ audit_host() {
             SYSTIME)      SYSTIME="$val" ;;
             SHARE)        SHARES+=("$val") ;;
             USER)         USERS+=("$val") ;;
+            SESSION)      SESSIONS+=("$val") ;;
+            GROUP)        DOM_GROUPS+=("$val") ;;
+            MIN_PW_LEN)   [[ -z "$MIN_PW_LEN" ]] && MIN_PW_LEN="$val" ;;
+            PW_COMPLEX)   [[ -z "$PW_COMPLEX" ]] && PW_COMPLEX="$val" ;;
             VULN)         VULNS+=("$val") ;;
             SERVER_GUID)  SERVER_GUID="$val" ;;
             UPTIME_DAYS)  UPTIME_DAYS="$val" ;;
@@ -634,6 +875,12 @@ audit_host() {
     # ---------------- native enrichment (preferred-when-present) ----------
     if [[ "$REACHABLE" == "yes" && $SAFE -eq 0 ]]; then
         enrich_native "$host"
+        # authed enrichment only when nmap is ABSENT (nmap NSE already did the authed
+        # enum under --script-args-file); one backend does the logons, not both.
+        if [[ -n "$CREDS" && "$use" != "nmap" ]]; then
+            if have smbclient || have rpcclient; then enrich_auth "$host"
+            else printf '%s[!]%s --creds needs nmap or smbclient/rpcclient; none present — proceeding UNAUTHENTICATED\n' "${C_Y}" "${C_RST}" >&2; fi
+        fi
     elif [[ "$REACHABLE" == "yes" ]]; then
         # even in --safe mode let nxc confirm signing/SMBv1 if present
         if have nxc; then
@@ -644,9 +891,14 @@ audit_host() {
         fi
     fi
 
+    # RPC named-pipe surface map (detection-only; opt-in)
+    [[ $RPC_SURFACE -eq 1 && "$REACHABLE" == "yes" ]] && rpc_surface "$host"
+
     # account_used hints at null/guest
     if [[ -z "$GUEST_SESSION" && "${ACCOUNT_USED,,}" == "guest" ]]; then GUEST_SESSION="yes"; fi
-    if [[ -z "$NULL_SESSION" ]]; then
+    # Only infer a null session from unauthenticated enumeration. With --creds the
+    # shares/users we see are the AUTHENTICATED principal's, never a null session.
+    if [[ -z "$NULL_SESSION" && -z "$CREDS" ]]; then
         { [[ -z "$ACCOUNT_USED" || "$ACCOUNT_USED" == "<blank>" ]] && [[ ${#SHARES[@]} -gt 0 || ${#USERS[@]} -gt 0 ]]; } && NULL_SESSION="yes"
     fi
 
@@ -778,11 +1030,32 @@ audit_host() {
         addck smb-stale-uptime MEDIUM fail
     fi
 
-    # weak domain password policy (null-session SAMR getdompwinfo)
+    # weak domain password policy (SAMR getdompwinfo — null session or authed)
     if [[ "$MIN_PW_LEN" =~ ^[0-9]+$ && "$MIN_PW_LEN" -lt 8 ]]; then
-        problems+=("[MEDIUM] smb-weak-pw-policy: domain minimum password length is ${MIN_PW_LEN} (read via null session; < 8)")
+        problems+=("[MEDIUM] smb-weak-pw-policy: domain minimum password length is ${MIN_PW_LEN} (< 8)")
         addck smb-weak-pw-policy MEDIUM fail
     fi
+
+    # ---- authenticated-mode status (INFO; a successful logon is not a weakness) ----
+    if [[ -n "$CREDS" ]]; then
+        if [[ ${#SESSIONS[@]} -gt 0 || ${#DOM_GROUPS[@]} -gt 0 || "$AUTH_OK" == "yes" ]]; then
+            AUTH_OK="yes"; addck smb-authenticated INFO info
+        else
+            AUTH_OK="failed"; addck smb-auth-failed INFO info
+            printf '%s[!]%s authenticated logon as %s returned no authed-only data (bad creds or no authed backend) — unauthenticated results only; no retry\n' "${C_Y}" "${C_RST}" "$CREDS_LABEL" >&2
+        fi
+    fi
+    # ---- RPC named-pipe surface (detection-only INFO anchors; never flip exit) ----
+    if [[ $RPC_SURFACE -eq 1 ]]; then
+        local rp rpipe
+        for rp in "${RPC_PIPES[@]:-}"; do
+            [[ -z "$rp" ]] && continue
+            rpipe="${rp%%|*}"; addck "smb-rpc-${rpipe}-exposed" INFO info
+        done
+    fi
+    # dedupe (authed + null-session passes can both append the same name)
+    [[ ${#USERS[@]} -gt 0 ]]  && mapfile -t USERS  < <(printf '%s\n' "${USERS[@]}"  | awk 'NF && !seen[$0]++')
+    [[ ${#SHARES[@]} -gt 0 ]] && mapfile -t SHARES < <(printf '%s\n' "${SHARES[@]}" | awk 'NF && !seen[$0]++')
 
     [[ ${#problems[@]} -gt 0 ]] && EXIT_CODE=1
 
@@ -821,6 +1094,24 @@ audit_host() {
             "$(jesc "$DNS_DOMAIN")" "$(jesc "$DNS_FOREST")" "$(jesc "$DNS_COMPUTER")" "$(jesc "$MAC_ADDR")" \
             "$(jesc "$SMB311")" "$([[ "$SMBGHOST_PRE" == yes ]] && echo true || echo false)" \
             "$([[ "$MIN_PW_LEN" =~ ^[0-9]+$ ]] && echo "$MIN_PW_LEN" || echo null)"
+        if [[ -n "$CREDS" || $RPC_SURFACE -eq 1 ]]; then
+            local sesj="" grpj="" rpj="" first2 x
+            first2=1; for x in "${SESSIONS[@]:-}"; do [[ -z "$x" ]] && continue
+                [[ $first2 -eq 0 ]] && sesj+=","; sesj+="\"$(jesc "$x")\""; first2=0; done
+            first2=1; for x in "${DOM_GROUPS[@]:-}"; do [[ -z "$x" ]] && continue
+                local gn gr; gn="${x%%|*}"; gr="$(printf '%s' "$x" | cut -d'|' -f2)"
+                [[ $first2 -eq 0 ]] && grpj+=","
+                grpj+="{\"name\":\"$(jesc "$gn")\",\"rid\":\"$(jesc "$gr")\"}"; first2=0; done
+            first2=1; for x in "${RPC_PIPES[@]:-}"; do [[ -z "$x" ]] && continue
+                local pp pi pr pb pc
+                pp="${x%%|*}"; pi="$(printf '%s' "$x" | cut -d'|' -f2)"; pr="$(printf '%s' "$x" | cut -d'|' -f3)"
+                pb="$(printf '%s' "$x" | cut -d'|' -f4)"; pc="$(printf '%s' "$x" | cut -d'|' -f5)"
+                [[ $first2 -eq 0 ]] && rpj+=","
+                rpj+="{\"pipe\":\"$(jesc "$pp")\",\"interface\":\"$(jesc "$pi")\",\"reachable\":$([[ "$pr" == yes ]] && echo true || echo false),\"bound\":$([[ "$pb" == yes ]] && echo true || echo false),\"cve\":\"$(jesc "$pc")\"}"; first2=0; done
+            printf '"authenticated":%s,"creds_source":"%s","rpc_surface":%s,"sessions":[%s],"groups":[%s],"rpc_pipes":[%s],' \
+                "$([[ "$AUTH_OK" == yes ]] && echo true || echo false)" "$(jesc "$CREDS_LABEL")" \
+                "$([[ $RPC_SURFACE -eq 1 ]] && echo true || echo false)" "$sesj" "$grpj" "$rpj"
+        fi
         printf '"shares":[%s],"users":[%s],"checks":[%s],"problems":[%s]}\n' "$sj" "$uj" "$cj" "$pj"
         return
     fi
@@ -855,6 +1146,23 @@ audit_host() {
         done
     fi
     [[ ${#USERS[@]} -gt 0 ]] && field "Users (RPC)" "${#USERS[@]} enumerated"
+    [[ -n "$CREDS" ]] && field "Auth" "${CREDS_LABEL} (${AUTH_OK:-?})"
+    [[ ${#SESSIONS[@]} -gt 0 ]] && field "Sessions" "${#SESSIONS[@]} active"
+    [[ ${#DOM_GROUPS[@]} -gt 0 ]] && field "Groups" "${#DOM_GROUPS[@]} enumerated"
+    if [[ $RPC_SURFACE -eq 1 ]]; then
+        if [[ ${#RPC_PIPES[@]} -gt 0 ]]; then
+            printf '    %s%s%s\n' "${C_DIM}" "RPC pipes (pipe  iface  reach/bound  cve):" "${C_RST}"
+            local rp
+            for rp in "${RPC_PIPES[@]}"; do
+                [[ -z "$rp" ]] && continue
+                printf '      %-10s %-10s %s/%s  %s\n' \
+                    "$(printf '%s' "$rp" | cut -d'|' -f1)" "$(printf '%s' "$rp" | cut -d'|' -f2)" \
+                    "$(printf '%s' "$rp" | cut -d'|' -f3)" "$(printf '%s' "$rp" | cut -d'|' -f4)" "$(printf '%s' "$rp" | cut -d'|' -f5)"
+            done
+        else
+            field "RPC pipes" "none reachable"
+        fi
+    fi
     echo
     if [[ ${#problems[@]} -eq 0 ]]; then
         ok "no SMB weaknesses detected"
@@ -877,13 +1185,52 @@ audit_host() {
 [[ ${#TARGETS[@]} -eq 0 ]] && { err "no hosts given"; usage; exit 2; }
 if ! have nmap && ! have python3; then err "need nmap or python3"; exit 2; fi
 
+# ---- gated creds: parse once; the password never reaches a child's argv ------
+if [[ -n "$CREDS_FILE" ]]; then
+    [[ -f "$CREDS_FILE" && -r "$CREDS_FILE" ]] || { err "--creds-file not a readable regular file: $CREDS_FILE"; exit 2; }
+    cf_mode="$(stat -c '%a' "$CREDS_FILE" 2>/dev/null || stat -f '%Lp' "$CREDS_FILE" 2>/dev/null || echo "")"
+    [[ -n "$cf_mode" && "${cf_mode: -2}" != "00" ]] && printf '%s[!]%s --creds-file %s is mode %s (group/world readable); chmod 600 recommended\n' "${C_Y}" "${C_RST}" "$CREDS_FILE" "$cf_mode" >&2
+    IFS= read -r CREDS < "$CREDS_FILE" || true    # line 1 only; contents never echoed
+    CREDS="${CREDS%$'\r'}"                          # CRLF-tolerant
+fi
+if [[ -n "$CREDS" || ${RPC_SURFACE} -eq 1 ]]; then
+    [[ ${#TARGETS[@]} -gt 1 ]] && { err "authenticated / --rpc-surface modes are single-target; host lists are Mimir's lane"; exit 2; }
+fi
+if [[ -n "$CREDS" ]]; then
+    cred_rest="$CREDS"; user_part="${cred_rest%%%*}"          # user portion = up to first '%'
+    if [[ "$user_part" == *'\'* ]]; then CRED_DOMAIN="${user_part%%\\*}"; user_part="${user_part#*\\}"
+    elif [[ "$user_part" == *'/'* ]]; then CRED_DOMAIN="${user_part%%/*}"; user_part="${user_part#*/}"; fi
+    CRED_USER="$user_part"
+    if [[ "$cred_rest" != *%* || -z "${cred_rest#*%}" ]]; then CRED_PASS="${SMB_PASS:-}"   # env when '%' absent/empty
+    else CRED_PASS="${cred_rest#*%}"; fi
+    unset SMB_PASS                                            # don't leak into unrelated children's environ
+    [[ -n "$CRED_USER" ]] || { err "--creds requires a username"; exit 2; }
+    [[ -n "$CRED_PASS" ]] || { err "--creds needs a password (after '%' or in \$SMB_PASS)"; exit 2; }
+    CREDS_LABEL="${CRED_DOMAIN:+${CRED_DOMAIN}\\}${CRED_USER}%***"
+    cred_umask="$(umask)"; umask 077                          # 0600 cred files for argv-free tools
+    if have smbclient || have rpcclient; then
+        AUTHFILE="$(mktemp 2>/dev/null)" && _CLEANUP_FILES+=("$AUTHFILE") && \
+            { printf 'username = %s\n' "$CRED_USER"; printf 'password = %s\n' "$CRED_PASS";
+              [[ -n "$CRED_DOMAIN" ]] && printf 'domain = %s\n' "$CRED_DOMAIN"; } > "$AUTHFILE"
+    fi
+    if have nmap; then
+        NSE_CRED_FILE="$(mktemp 2>/dev/null)" && _CLEANUP_FILES+=("$NSE_CRED_FILE") && \
+            { printf 'smbusername=%s\n' "$CRED_USER"; printf 'smbpassword=%s\n' "$CRED_PASS";
+              [[ -n "$CRED_DOMAIN" ]] && printf 'smbdomain=%s\n' "$CRED_DOMAIN"; } > "$NSE_CRED_FILE"
+    fi
+    umask "$cred_umask"
+fi
+
 # authorized-use banner (stderr so it never pollutes --json stdout)
 printf '%s[*] smb-audit — authorized / lab use only. Read-only enumeration.%s\n' \
     "${C_DIM}" "${C_RST}" >&2
+[[ -n "$CREDS" ]] && printf '%s[!]%s authenticated read-only enum as %s — one logon, no spray, no mutation\n' "${C_Y}" "${C_RST}" "$CREDS_LABEL" >&2
 if [[ $JSON -eq 0 ]]; then
     MODE=""
     [[ $SAFE -eq 1 ]] && MODE+=" (safe)"
     [[ $VULN -eq 1 ]] && MODE+=" (+vuln)"
+    [[ -n "$CREDS" ]] && MODE+=" (+creds)"
+    [[ $RPC_SURFACE -eq 1 ]] && MODE+=" (+rpc-surface)"
     info "smb-audit — ${#TARGETS[@]} target(s), backend=${BACKEND}, timeout ${TIMEOUT}s${MODE}"
 fi
 
