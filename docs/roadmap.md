@@ -26,6 +26,7 @@ installer, authorized-use only, human + `--json` output, exit `0`/`1`/`2`.
 - `graph/` — the "red ribbon" knowledge-graph exporter (analyser --json + vuln DB → nodes/edges/graph.json; graphify/Mimir/Crucible ingestible).
 - `appsec/webscan-lite.sh` + `appsec/webscan-heavy.sh` — web-app scanners (passive posture; deep crawl + discovery + safe injection indicators).
 - `webapp/` — the Arsenal Console (local web GUI) that runs the tools and exports an engagement bundle to Mimir & Crucible; see `docs/integration.md`.
+- `installers/defensive-arsenal.sh` — blue-team / DFIR / NSM installer: NSM · DFIR · Detection · Endpoint discipline menu, apt-first with first-party GitHub-release fallback, dry-run-safe, for a fresh Kali/Debian/Ubuntu/Parrot box. Vendor-repo tools (Sysmon/Falco/Wazuh/Auditbeat/ntopng) are printed as manual follow-ups, never silently added.
 
 ## Next — analysers (read-only)
 - **`tls/cert-expiry-monitor.sh`** — fan `ssl-audit --json` over a host list, emit only soon-to-expire/weak certs (cron + alert).
@@ -45,9 +46,6 @@ Each still runs by hand and stands alone; they just make results easier to reuse
 - **`creds/hash-triage.sh`** — identify hash types, drive Hashcat/John, report cracked ratio.
 - **`postex/loot-parser.sh`** — normalize BloodHound/secretsdump/PEAS output into findings.
 - **`postex/pivot-setup.sh`** — one-command ligolo-ng / sshuttle / chisel tunnels.
-
-## Next — defensive
-- **`installers/defensive-arsenal.sh`** — blue-team counterpart: Zeek, Suricata, tshark, Volatility, YARA, Sigma, osquery.
 
 ## Housekeeping
 - **`kali-nova`** (local `kali-nova.tar.gz`) is a standalone desktop-theming

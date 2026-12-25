@@ -123,6 +123,31 @@ gate "appsec/webscan-auth.sh" 'same_origin\(url\): h.update\(sess\)' "webscan-au
 gate "appsec/webscan-auth.sh" 'hops<5' "webscan-auth follows redirects manually (no cross-origin leak on follow)"
 gate "smb/smb-audit.sh" '^VULN=0' "smb vuln scripts default OFF (--vuln)"
 
+# ---- 7. defensive-arsenal installer (v1) -----------------------------------
+# Blue-team counterpart to kali-arsenal: assert the discipline filter, that
+# dry-run is side-effect-free, and that vendor-repo tools are never silently
+# wired in as third-party apt sources. Offline: NSM is apt-only, rules git-only.
+sect "defensive-arsenal installer (v1)"
+DA="installers/defensive-arsenal.sh"
+if bash -n "$ROOT/$DA" 2>/dev/null; then pass "defensive-arsenal bash -n"; else fail "defensive-arsenal bash -n"; fi
+gate "$DA" 'AUTHORIZED / LAB / SOC / DFIR USE ONLY' "defensive: authorized-use banner"
+gate "$DA" '^CATEGORY_MODE=0' "defensive: discipline filter defaults OFF (full install)"
+gate "$DA" '^cat_skip\(\)' "defensive: cat_skip discipline filter present"
+gate "$DA" 'would prepare' "defensive: setup_dirs is dry-run side-effect-free"
+gate "$DA" 'vendor_notes\(\)' "defensive: vendor-repo tools kept as manual notes"
+ungated "$DA" 'add-apt-repository|tee +/etc/apt/sources\.list' "defensive: adds no third-party apt repos"
+NSM_APT="$(bash "$ROOT/$DA" --category nsm --dry-run 2>/dev/null | grep 'would apt-get install')"
+if grep -q 'suricata' <<<"$NSM_APT" && ! grep -qE 'sleuthkit|auditd|yara' <<<"$NSM_APT"; then
+    pass "defensive: --category nsm installs NSM, excludes DFIR/DETECT/ENDPOINT"
+else fail "defensive: --category nsm filter"; fi
+RULES_OUT="$(bash "$ROOT/$DA" --category rules --dry-run 2>/dev/null | grep 'would git clone')"
+if grep -q 'SigmaHQ/sigma' <<<"$RULES_OUT" && ! grep -q 'Neo23x0/Loki' <<<"$RULES_OUT"; then
+    pass "defensive: --category rules clones rule-sets only (no scanners)"
+else fail "defensive: --category rules filter"; fi
+bash "$ROOT/$DA" --category bogus  >/dev/null 2>&1; [[ $? -eq 2 ]] && pass "defensive: unknown discipline -> exit 2"      || fail "defensive: unknown discipline exit code"
+bash "$ROOT/$DA" </dev/null        >/dev/null 2>&1; [[ $? -eq 0 ]] && pass "defensive: bare/no-TTY -> usage (exit 0)"      || fail "defensive: bare/no-TTY exit code"
+bash "$ROOT/$DA" --dry-run         >/dev/null 2>&1; [[ $? -eq 2 ]] && pass "defensive: nothing-selected -> exit 2"        || fail "defensive: nothing-selected exit code"
+
 # ---- summary ---------------------------------------------------------------
 printf '\n%s%d passed%s, %s%d failed%s\n' "$G" "$PASS" "$Z" "$([[ $FAIL -gt 0 ]] && echo "$R")" "$FAIL" "$Z"
 [[ $FAIL -eq 0 ]]
