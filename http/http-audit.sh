@@ -241,7 +241,9 @@ audit_url() {
     for tok in "${_toks[@]:-}"; do
         [[ "$tok" =~ ^([A-Za-z][A-Za-z0-9._+-]*)/([0-9][0-9A-Za-z._-]*) ]] && add_component "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "banner"
     done
-    [[ -n "$aspnet" ]] && add_component "ASP.NET" "$aspnet" "header"
+    # X-AspNet(Mvc)-Version is attacker-controlled and (unlike the banner tokens above) bypasses the
+    # extraction regex — constrain it to a clean version so it can't inject into the --cve handoff string.
+    [[ -n "$aspnet" && "$aspnet" =~ ^[0-9][0-9A-Za-z._-]*$ ]] && add_component "ASP.NET" "$aspnet" "header"
     if [[ ${#COMPONENTS[@]} -gt 0 && -n "${COMPONENTS[0]:-}" ]]; then
         top_product="${COMPONENTS[0]%%|*}"; local _r0="${COMPONENTS[0]#*|}"; top_version="${_r0%%|*}"
     fi
@@ -257,6 +259,8 @@ audit_url() {
             [[ -z "$_c" ]] && continue
             _n="${_c%%|*}"; _rv="${_c#*|}"; _vv="${_rv%%|*}"
             [[ -z "$_vv" ]] && continue                      # only versioned components are resolvable
+            # the handoff is a paste-ready shell command; only emit shell-safe product/version tokens
+            [[ "$_n" =~ ^[A-Za-z][A-Za-z0-9._+-]*$ && "$_vv" =~ ^[0-9][0-9A-Za-z._+-]*$ ]] || continue
             cve_handoff+=("arsenal vulndb \"${_n}\" \"${_vv}\"")
         done
     fi

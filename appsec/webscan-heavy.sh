@@ -244,7 +244,9 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 _NOFOLLOW=urllib.request.build_opener(_NoRedirect)
 
 def same_origin(u):
-    p=urllib.parse.urlparse(u); return (p.scheme in ("http","https")) and p.netloc==base.netloc
+    # scheme MUST match base: an http hop on an https target is a DIFFERENT origin — attaching
+    # the session there would put Cookie/Authorization on the wire in cleartext (inv 7).
+    p=urllib.parse.urlparse(u); return p.scheme==base.scheme and p.netloc.lower()==base.netloc.lower()
 
 def fetch(url, method="GET", data=None, ctype=None, anon=False):
     # Follow redirects MANUALLY (<=5 hops). The operator session (EXTRA_HEADERS) is
@@ -340,9 +342,10 @@ for seed in ("/robots.txt","/sitemap.xml"):
         for m in re.findall(r"Disallow:\s*(\S+)|<loc>\s*([^<\s]+)", sb or "", re.I):
             path=(m[0] or m[1]).strip()
             u=urllib.parse.urljoin(origin, path)
-            if path and same_origin(u) and u not in seen: seen.add(u); queue.append((u,1))
+            if path and same_origin(u) and u not in seen and not DANGER_RE.search(u): seen.add(u); queue.append((u,1))
 while queue and n<MAXPAGES:
     url,d=queue.pop(0)
+    if DANGER_RE.search(url): continue    # never fetch a logout / state-changing URL (session may be attached)
     st,hd,body,final=fetch(url)
     if st==0: continue
     n+=1; pages.append({"url":url,"status":st})
@@ -352,7 +355,7 @@ while queue and n<MAXPAGES:
         scan_comments(body, url); scan_dom(body, url); scan_sourcemap(body, url); detect_js_lib(body, url)
     if d<DEPTH and "text/html" in hd.get("Content-Type",""):
         for link in extract(url, body):
-            if same_origin(link) and link not in seen and len(seen)<MAXPAGES*3:
+            if same_origin(link) and link not in seen and len(seen)<MAXPAGES*3 and not DANGER_RE.search(link):
                 seen.add(link); queue.append((link, d+1))
 # fetch JS to mine more endpoints + scan for secrets / libs / DOM sinks / maps
 for j in list(js_files)[:20]:
@@ -476,6 +479,7 @@ if DO_BRUTE:
         problems.append("content discovery skipped: soft-404 (site returns 200 for missing paths)")
     else:
         for w in words:
+            if DANGER_RE.search("/"+w): continue    # never probe a logout/state-changing path with the session
             code,_,_,_=fetch(origin+"/"+w)
             if code in (200,206,401,403):
                 discovered.append({"path":"/"+w,"code":code})
@@ -532,14 +536,23 @@ if DO_VULN_PROBES:
         else:
             hit=(sc==200) and not _vp_soft                          # status-only: require real 200 (bare 401/403 is inconclusive)
         if hit:
-            vuln_probes.append({"cve":cve,"product":prod,"path":path,"status":sc})
-            addprod(prod,"","vuln-probe")
-            problems.append("exposed endpoint associated with %s (%s)%s - INDICATOR only, no exploitation performed; verify manually"%(cve,prod," KEV" if kev else ""))
+            vuln_probes.append({"cve":cve,"product":prod,"path":path,"status":sc,"evidence":("signature" if sigrx else "status")})
+            if sigrx:
+                # a product/version body signature matched -> real evidence; a KEV tag is warranted
+                addprod(prod,"","vuln-probe")
+                problems.append("exposed endpoint associated with %s (%s)%s - INDICATOR only, no exploitation performed; verify manually"%(cve,prod," KEV" if kev else ""))
+            else:
+                # status-only presence: a bare 200 on a path that patched hosts also serve. Do NOT tag
+                # KEV/critical off a status code (severity.py escalates " KEV" to 9.5) — emit a presence note.
+                problems.append("endpoint present at %s (possibly %s / %s) - PRESENCE only, status %d, no version evidence; verify the product version manually"%(path,prod,cve,sc))
 
 # ---- safe, opt-in injection INDICATORS (benign markers only) ----
 xss=[]; sqli=[]; ssti=[]; redir=[]; lfi=[]
 if DO_ACTIVE:
-    targets=list(endpoints)[:40]
+    # single-target contract (inv 2): only probe endpoints on the ORIGINAL origin — extract() harvests
+    # third-party href/src/action URLs too, and active injection must never reach an off-target host.
+    # Also never inject into a logout / state-changing endpoint (inv 1).
+    targets=[u for u in endpoints if same_origin(u) and not DANGER_RE.search(u)][:40]
     marker="arsxss"+str(len(endpoints)%9973)+"zz"
     for u in targets:
         p=urllib.parse.urlparse(u); qs=urllib.parse.parse_qsl(p.query)
@@ -622,8 +635,11 @@ if DO_IDOR:
 nuclei_hits=[]
 if DO_NUCLEI and shutil.which("nuclei"):
     try:
+        # scrub the operator session from the child's environment — nuclei runs unauthenticated and
+        # must not inherit COOKIE/HEADER in its /proc/<pid>/environ (inv 3: minimise secret exposure).
+        _nenv={k:v for k,v in os.environ.items() if k not in ("COOKIE","HEADER")}
         pr=subprocess.run(["nuclei","-u",TARGET,"-silent","-jsonl","-duc","-timeout","10","-rl","50"],
-                          capture_output=True, text=True, timeout=300)
+                          capture_output=True, text=True, timeout=300, env=_nenv)
         for ln in (pr.stdout or "").splitlines():
             try: t=json.loads(ln)
             except Exception: continue

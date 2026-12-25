@@ -570,32 +570,60 @@ def http_get(scheme, path):
 
 def http_get_full(scheme, path, auth=None):
     # additive variant returning (code, headers_dict, body); adds HTTP Basic when auth=(u,p).
+    # SECURITY (inv 7): never auto-follow redirects while a credential may be attached.
+    # urllib's default opener re-sends the Authorization header across a cross-origin 3xx
+    # with NO same-origin check. Install a non-following opener and walk redirects by hand,
+    # re-attaching the secret ONLY on a hop whose scheme/host/port is the original target.
     import urllib.request
     import urllib.error
-    url = "%s://%s:%d%s" % (scheme, HOST, PORT, path)
+    import urllib.parse
+
+    class _NoFollow(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None  # surface the 3xx to us; we decide whether (and where) to follow
+
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    hdrs = {"User-Agent": "db-audit"}
-    if auth:
-        hdrs["Authorization"] = "Basic " + _b64.b64encode(("%s:%s" % auth).encode()).decode()
-    req = urllib.request.Request(url, headers=hdrs)
-    try:
-        r = urllib.request.urlopen(req, timeout=TMO, context=ctx)
+    ctx.verify_mode = ssl.CERT_NONE   # internal DB endpoints are routinely self-signed; the
+                                      # same-origin guard below is what contains the credential
+    opener = urllib.request.build_opener(_NoFollow, urllib.request.HTTPSHandler(context=ctx))
+
+    def _is_target(u):
+        q = urllib.parse.urlparse(u)
+        dflt = 443 if q.scheme == "https" else 80
+        return q.scheme == scheme and (q.hostname or "") == HOST and (q.port or dflt) == PORT
+
+    cur = "%s://%s:%d%s" % (scheme, HOST, PORT, path)
+    for _hop in range(6):
+        hdrs = {"User-Agent": "db-audit"}
+        if auth and _is_target(cur):      # attach the secret ONLY to the original target origin
+            hdrs["Authorization"] = "Basic " + _b64.b64encode(("%s:%s" % auth).encode()).decode()
+        req = urllib.request.Request(cur, headers=hdrs)
+        try:
+            r = opener.open(req, timeout=TMO)
+        except urllib.error.HTTPError as e:
+            try:
+                hd = {k.lower(): v for k, v in e.getheaders()}
+            except Exception:
+                hd = {}
+            try:
+                body = e.read(2048).decode("utf-8", "replace")
+            except Exception:
+                body = ""
+            return e.code, hd, body
+        except Exception as e:
+            return None, {}, str(e)
+        code = r.getcode()
         hd = {k.lower(): v for k, v in r.getheaders()}
-        return r.getcode(), hd, r.read(65536).decode("utf-8", "replace")
-    except urllib.error.HTTPError as e:
-        try:
-            hd = {k.lower(): v for k, v in e.getheaders()}
-        except Exception:
-            hd = {}
-        try:
-            body = e.read(2048).decode("utf-8", "replace")
-        except Exception:
-            body = ""
-        return e.code, hd, body
-    except Exception as e:
-        return None, {}, str(e)
+        if code in (301, 302, 303, 307, 308):
+            loc = hd.get("location", "")
+            nxt = urllib.parse.urljoin(cur, loc) if loc else ""
+            if nxt and _is_target(nxt):
+                cur = nxt
+                continue                  # same-origin hop: follow, re-attach the secret next loop
+            return code, hd, ""           # cross-origin / downgrade / no Location: STOP, secret stays on-target
+        return code, hd, r.read(65536).decode("utf-8", "replace")
+    return None, {}, "too many redirects"
 
 
 # --- SCRAM (RFC 5802) client — shared by the authenticated postgres & mongo paths.
@@ -1404,12 +1432,19 @@ def audit_etcd():
     c2, h2, b2 = http_get_full(scheme, "/v2/keys?recursive=false", auth)
     if c2 == 200:
         try:
-            node = json.loads(b2).get("node", {})
-            nkeys = len(node.get("nodes", [])) if isinstance(node.get("nodes"), list) else 0
-            if AUTHED:
-                add("info", "etcd: /v2/keys readable as %s (%d top-level key(s))" % (CREDS_USER, nkeys))
-            else:
-                add("critical", "etcd: /v2/keys readable WITHOUT authentication (%d top-level key(s)) — cluster/secret/k8s-state exposure" % nkeys)
+            j2 = json.loads(b2)
+            # Require positive etcd v2 shape (an "action" verb + a dict "node", or a confirmed
+            # /version) before escalating — a bare 200 + arbitrary JSON from some OTHER HTTP API
+            # must not inflate to CRITICAL / grade-F. Mirrors the /v2/members & clickhouse guards.
+            is_etcd = isinstance(j2, dict) and isinstance(j2.get("node"), dict) \
+                and ("action" in j2 or state.get("version"))
+            if is_etcd:
+                node = j2.get("node", {})
+                nkeys = len(node.get("nodes", [])) if isinstance(node.get("nodes"), list) else 0
+                if AUTHED:
+                    add("info", "etcd: /v2/keys readable as %s (%d top-level key(s))" % (CREDS_USER, nkeys))
+                else:
+                    add("critical", "etcd: /v2/keys readable WITHOUT authentication (%d top-level key(s)) — cluster/secret/k8s-state exposure" % nkeys)
         except Exception:
             pass
     c3, h3, b3 = http_get_full(scheme, "/v2/members", auth)

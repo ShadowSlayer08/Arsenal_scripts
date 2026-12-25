@@ -25,9 +25,10 @@ _RULES = [
      r"as-rep|kerberoast|xss indicator|sql-error indicator|ssti indicator|open-redirect|"
      r"weak public key|weak ec key|hostname mismatch|exposed sensitive|\.git|\.env|"
      r"axfr|zone transfer|p=none|sqli|cleartext http|graphql introspection|api spec exposed|"
-     r"idor indicator|broken access control|cwe-639", "high", 7.5, "high"),
+     r"idor indicator|broken access control|cwe-639|"
+     r"cross-origin data theft|origin-validation bypass", "high", 7.5, "high"),
     (r"\[medium\]|weak|deprecated|self-signed|no forward secrecy|no pfs|sweet32|rc4|"
-     r"missing (hsts|content-security|x-frame|strict-transport)|cors reflects|"
+     r"missing (hsts|content-security|x-frame|strict-transport)|cors:?\s*reflects|"
      r"version disclosure|insecure renegotiation|compression|crime|v3 not detected|"
      r"soft.?404|clickjacking|mixed content|dmarc|spf|dkim|caa|dnssec", "medium", 5.0, "medium"),
     (r"\[low\]|missing (x-content-type|referrer-policy|permissions-policy)|"
